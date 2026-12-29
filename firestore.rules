@@ -1,0 +1,686 @@
+rules_version = '2';
+
+// CampusOS Zero-Trust Multi-Tenant Firestore Security Rules (Spark Free Tier)
+// NOTE: Client SDK rules govern client traffic only. Production Firebase Admin/IAM
+// credentials bypass Security Rules and must be tightly restricted externally.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Default Deny-All Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Global Security Primitives ----------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 2 && slug.size() <= 64 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // Super Admin identity check (NEVER trusts client-provided role fields)
+    function isSuperAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'rupeshreddy013@gmail.com' ||
+        exists(/databases/$(database)/documents/superAdmins/$(request.auth.uid))
+      );
+    }
+
+    // Tenant Membership Master Gate
+    function memberPath(collegeId, uid) {
+      return /databases/$(database)/documents/colleges/$(collegeId)/members/$(uid);
+    }
+
+    function isMember(collegeId) {
+      return isSignedIn() && exists(memberPath(collegeId, request.auth.uid));
+    }
+
+    function memberRole(collegeId) {
+      return get(memberPath(collegeId, request.auth.uid)).data.role;
+    }
+
+    function collegePath(collegeId) {
+      return /databases/$(database)/documents/colleges/$(collegeId);
+    }
+
+    function collegeActive(collegeId) {
+      return exists(collegePath(collegeId)) && get(collegePath(collegeId)).data.status == 'active';
+    }
+
+    function memberActive(collegeId) {
+      return isMember(collegeId) && get(memberPath(collegeId, request.auth.uid)).data.status == 'active';
+    }
+
+    function canReadNotice(collegeId, noticeData) {
+      return memberActive(collegeId) && (
+        isCollegeAdminOrPrincipal(collegeId) ||
+        isCollegeFaculty(collegeId) ||
+        (collegeActive(collegeId) && (
+          noticeData.audience == 'all' ||
+          noticeData.authorUid == request.auth.uid ||
+          (noticeData.audience == 'students' && memberRole(collegeId) == 'student') ||
+          (noticeData.audience == 'parents' && memberRole(collegeId) == 'parent') ||
+          (noticeData.audience == 'faculty' && memberRole(collegeId) in ['faculty', 'hod', 'exam_controller', 'vice_principal'])
+        ))
+      );
+    }
+
+    function isCollegeAdminOrPrincipal(collegeId) {
+      return isVerified() && memberActive(collegeId) &&
+        memberRole(collegeId) in ['admin', 'principal', 'management', 'vice_principal'];
+    }
+
+    function isCollegeApprover(collegeId) {
+      return isVerified() && memberActive(collegeId) &&
+        memberRole(collegeId) in ['admin', 'principal', 'management', 'vice_principal', 'hod'];
+    }
+
+    function isCollegeFaculty(collegeId) {
+      return isVerified() && memberActive(collegeId) &&
+        memberRole(collegeId) in ['faculty', 'hod', 'exam_controller', 'vice_principal'];
+    }
+
+    function isCollegeStaffOrAdmin(collegeId) {
+      return isVerified() && memberActive(collegeId) &&
+        memberRole(collegeId) in ['admin', 'principal', 'management', 'vice_principal', 'hod', 'faculty', 'accountant', 'librarian', 'hostel_warden', 'transport_manager', 'placement_officer', 'admission_officer', 'exam_controller', 'hr_manager', 'staff'];
+    }
+
+    // Narrowly-scoped, time-limited, college-approved, non-revoked Support Access check
+    // Request ID convention: "<collegeId>_<scope>_<superAdminUid>"
+    function hasApprovedSupportAccess(collegeId, scope) {
+      let reqId = collegeId + '_' + scope + '_' + request.auth.uid;
+      let path = /databases/$(database)/documents/supportAccessRequests/$(reqId);
+      return isSuperAdmin() &&
+        exists(path) &&
+        get(path).data.status == 'approved' &&
+        get(path).data.collegeId == collegeId &&
+        get(path).data.scope == scope &&
+        get(path).data.requestedByUid == request.auth.uid &&
+        get(path).data.expiresAt > request.time;
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'collegeId', 'emailVerified', 'themePreference', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('collegeId' in data) || isValidId(data.collegeId)) &&
+        (!('themePreference' in data) || data.themePreference in ['dark', 'light']);
+    }
+
+    function isValidCollegeSummary(data) {
+      return data.keys().hasAll(['collegeId', 'name', 'slug', 'officialEmail', 'status', 'plan', 'primaryColor', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['collegeId', 'name', 'slug', 'type', 'location', 'officialEmail', 'affiliation', 'status', 'plan', 'primaryColor', 'templateId', 'studentCount', 'facultyCount', 'departmentCount', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.collegeId) &&
+        data.name is string && data.name.size() >= 3 && data.name.size() <= 140 &&
+        isValidSlug(data.slug) &&
+        data.officialEmail is string && data.officialEmail.size() <= 200 &&
+        data.status in ['pending', 'active', 'suspended', 'rejected'] &&
+        data.plan in ['trial', 'standard', 'enterprise'] &&
+        data.primaryColor is string && data.primaryColor.matches('^#[0-9a-fA-F]{6}$') &&
+        isValidId(data.createdByUid);
+    }
+
+    function isValidSiteContent(data) {
+      return data.keys().hasAll(['collegeId', 'slug', 'name', 'primaryColor', 'isPublished', 'updatedAt']) &&
+        data.keys().hasOnly(['collegeId', 'slug', 'name', 'tagline', 'primaryColor', 'secondaryColor', 'templateId', 'chairmanMessage', 'principalMessage', 'aboutText', 'visionText', 'missionText', 'enabledPages', 'departments', 'events', 'showPoweredBy', 'isPublished', 'updatedAt']) &&
+        isValidId(data.collegeId) &&
+        isValidSlug(data.slug) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 140 &&
+        data.primaryColor is string && data.primaryColor.size() <= 20 &&
+        data.isPublished is bool &&
+        (!('showPoweredBy' in data) || data.showPoweredBy is bool) &&
+        (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 220)) &&
+        (!('aboutText' in data) || (data.aboutText is string && data.aboutText.size() <= 2500)) &&
+        (!('chairmanMessage' in data) || (data.chairmanMessage is string && data.chairmanMessage.size() <= 2000)) &&
+        (!('principalMessage' in data) || (data.principalMessage is string && data.principalMessage.size() <= 2000)) &&
+        (!('enabledPages' in data) || (data.enabledPages is list && data.enabledPages.size() <= 30));
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['recordId', 'studentId', 'subject', 'date', 'status', 'markedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['recordId', 'studentId', 'studentUid', 'parentUid', 'department', 'semester', 'section', 'classSession', 'subject', 'date', 'status', 'markedByUid', 'updatedAt']) &&
+        isValidId(data.recordId) &&
+        data.studentId is string && data.studentId.size() <= 64 &&
+        data.subject is string && data.subject.size() <= 100 &&
+        data.date is string && data.date.size() <= 20 &&
+        (!('semester' in data) || (data.semester is int && data.semester >= 1 && data.semester <= 12)) &&
+        (!('section' in data) || (data.section is string && data.section.size() <= 16)) &&
+        (!('classSession' in data) || (data.classSession is string && data.classSession.size() <= 40)) &&
+        data.status in ['present', 'absent', 'late'] &&
+        isValidId(data.markedByUid);
+    }
+
+    function isValidNotice(data) {
+      return data.keys().hasAll(['noticeId', 'title', 'body', 'audience', 'authorUid', 'createdAt']) &&
+        data.keys().hasOnly(['noticeId', 'title', 'body', 'audience', 'category', 'authorUid', 'createdAt']) &&
+        isValidId(data.noticeId) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.body is string && data.body.size() >= 2 && data.body.size() <= 2000 &&
+        data.audience in ['all', 'faculty', 'students', 'parents'] &&
+        isValidId(data.authorUid);
+    }
+
+    function isValidSupportRequest(data) {
+      return data.keys().hasAll(['requestId', 'collegeId', 'requestedByUid', 'scope', 'reason', 'status', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['requestId', 'collegeId', 'requestedByUid', 'scope', 'reason', 'status', 'expiresAt', 'approvedByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.requestId) &&
+        isValidId(data.collegeId) &&
+        isValidId(data.requestedByUid) &&
+        data.scope in ['students', 'attendance', 'marks', 'finance', 'documents'] &&
+        data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500 &&
+        data.status in ['pending', 'approved', 'denied', 'revoked', 'expired'];
+    }
+
+    function isValidAdmission(data) {
+      return data.keys().hasAll(['applicationId', 'applicantName', 'email', 'program', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['applicationId', 'applicantName', 'email', 'program', 'score', 'phone', 'status', 'createdAt']) &&
+        isValidId(data.applicationId) &&
+        data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120 &&
+        data.email is string && data.email.size() <= 200 &&
+        data.program is string && data.program.size() <= 100 &&
+        data.status in ['submitted', 'reviewed', 'accepted', 'rejected'];
+    }
+
+    function isValidGrievance(data) {
+      return data.keys().hasAll(['grievanceId', 'category', 'subject', 'description', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['grievanceId', 'submittedByUid', 'category', 'subject', 'description', 'status', 'createdAt']) &&
+        isValidId(data.grievanceId) &&
+        data.category is string && data.category.size() <= 60 &&
+        data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 140 &&
+        data.description is string && data.description.size() >= 5 && data.description.size() <= 2000 &&
+        data.status in ['open', 'in_review', 'resolved'];
+    }
+
+    // ---------- Connection Probe ----------
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // ---------- Super Admin Allowlist (Read-only for self, never client-writable) ----------
+    match /superAdmins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // ---------- User Profiles (PII Isolated, No Self-Assigned Roles) ----------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow create: if isValidId(uid) && isSignedIn() && request.auth.uid == uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid;
+      allow update: if isValidId(uid) && isSignedIn() && request.auth.uid == uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'themePreference', 'updatedAt']);
+      allow list, delete: if false;
+    }
+
+    // ---------- Zone A: Public Unique Slug Registry ----------
+    match /slugs/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if false;
+      allow create: if isValidSlug(slug) && isVerified() &&
+        incoming().keys().hasAll(['slug', 'collegeId', 'createdAt']) &&
+        incoming().keys().hasOnly(['slug', 'collegeId', 'createdAt']) &&
+        incoming().slug == slug &&
+        isValidId(incoming().collegeId) &&
+        !exists(/databases/$(database)/documents/slugs/$(slug));
+      allow update, delete: if false;
+    }
+
+    // ---------- Platform Metadata & Protected One-Time Seed Sentinel ----------
+    match /platform_meta/{docId} {
+      allow get: if isValidId(docId) && (
+        isSuperAdmin() ||
+        (docId == 'ai_config' && isSignedIn())
+      );
+      allow create, update: if isValidId(docId) && isSuperAdmin();
+      allow list, delete: if false;
+    }
+
+    // ---------- Support Access Requests (Time-Bounded, College-Approved, Revocable) ----------
+    match /supportAccessRequests/{reqId} {
+      allow get: if isValidId(reqId) && isSignedIn() && (
+        isSuperAdmin() ||
+        isCollegeAdminOrPrincipal(existing().collegeId)
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        isCollegeAdminOrPrincipal(resource.data.collegeId)
+      );
+      // Super Admin can request access only as 'pending'
+      allow create: if isValidId(reqId) && isSuperAdmin() &&
+        isValidSupportRequest(incoming()) &&
+        incoming().requestId == reqId &&
+        incoming().requestedByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().requestId == incoming().collegeId + '_' + incoming().scope + '_' + request.auth.uid;
+      // ONLY College Admin/Principal can approve, deny, or revoke! Super Admin cannot self-approve!
+      allow update: if isValidId(reqId) && isValidSupportRequest(incoming()) &&
+        incoming().collegeId == existing().collegeId &&
+        incoming().requestedByUid == existing().requestedByUid &&
+        incoming().scope == existing().scope &&
+        incoming().createdAt == existing().createdAt &&
+        isCollegeAdminOrPrincipal(existing().collegeId) &&
+        incoming().status in ['approved', 'denied', 'revoked'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedByUid', 'expiresAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ---------- Platform Support Tickets ----------
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isSignedIn() && (
+        isSuperAdmin() || isCollegeAdminOrPrincipal(existing().collegeId)
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() || isCollegeAdminOrPrincipal(resource.data.collegeId)
+      );
+      allow create: if isValidId(ticketId) && isVerified() &&
+        incoming().keys().hasAll(['ticketId', 'collegeId', 'subject', 'priority', 'status', 'createdByUid', 'createdAt']) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().status == 'open' &&
+        isCollegeAdminOrPrincipal(incoming().collegeId);
+      allow update: if isValidId(ticketId) && isSuperAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if false;
+    }
+
+    // ---------- Immutable Audit Logs ----------
+    match /auditLogs/{logId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(logId) && isVerified() &&
+        incoming().keys().hasAll(['logId', 'actorUid', 'action', 'targetId', 'createdAt']) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().action is string && incoming().action.size() <= 120;
+      allow update, delete: if false;
+    }
+
+    // ---------- College-Issued Invitations ----------
+    match /invitations/{inviteId} {
+      allow get: if isValidId(inviteId) && isVerified() && (
+        existing().email == request.auth.token.email ||
+        isCollegeAdminOrPrincipal(existing().collegeId)
+      );
+      allow list: if isVerified() && (
+        resource.data.email == request.auth.token.email ||
+        isCollegeAdminOrPrincipal(resource.data.collegeId)
+      );
+      allow create: if isValidId(inviteId) && isVerified() &&
+        incoming().keys().hasAll(['inviteId', 'collegeId', 'email', 'role', 'status', 'invitedByUid', 'createdAt']) &&
+        incoming().status == 'pending' &&
+        incoming().invitedByUid == request.auth.uid &&
+        (isCollegeAdminOrPrincipal(incoming().collegeId) || isSuperAdmin());
+      allow update: if isValidId(inviteId) && isVerified() &&
+        existing().status == 'pending' &&
+        incoming().status == 'accepted' &&
+        existing().email == request.auth.token.email &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if false;
+    }
+
+    // ---------- Zone B: Colleges (Operational Metadata Only) ----------
+    match /colleges/{collegeId} {
+      // Operational summary readable by Super Admin or verified members of this college only
+      allow get: if isValidId(collegeId) && isSignedIn() && (
+        isSuperAdmin() || isMember(collegeId) || existing().createdByUid == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() || resource.data.createdByUid == request.auth.uid
+      );
+      // College registration ALWAYS starts as 'pending' — self-activation is forbidden!
+      allow create: if isValidId(collegeId) && isVerified() &&
+        isValidCollegeSummary(incoming()) &&
+        incoming().collegeId == collegeId &&
+        incoming().createdByUid == request.auth.uid &&
+        (incoming().status == 'pending' || (isSuperAdmin() && incoming().isDemo == true));
+      // Super Admin approves/suspends/manages plan; College Admin updates branding/counts only (cannot self-activate!)
+      allow update: if isValidId(collegeId) && isValidCollegeSummary(incoming()) &&
+        incoming().collegeId == existing().collegeId &&
+        incoming().slug == existing().slug &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'plan', 'updatedAt'])) ||
+          (isCollegeAdminOrPrincipal(collegeId) &&
+            incoming().status == existing().status &&
+            incoming().plan == existing().plan &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'affiliation', 'primaryColor', 'templateId', 'studentCount', 'facultyCount', 'departmentCount', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      // ---------- Zone A: Published Public Website Content (Strictly Separated) ----------
+      match /public_site/{docId} {
+        allow get: if isValidId(docId);
+        allow list: if false;
+        allow create, update: if isValidId(docId) && isValidSiteContent(incoming()) &&
+          incoming().collegeId == collegeId &&
+          (isCollegeAdminOrPrincipal(collegeId) || (isSuperAdmin() && docId == 'published' && get(/databases/$(database)/documents/colleges/$(collegeId)).data.isDemo == true));
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Unpublished Draft Website Content (College Admin Only) ----------
+      match /site_drafts/{docId} {
+        allow get: if isValidId(docId) && isCollegeAdminOrPrincipal(collegeId);
+        allow list: if false;
+        allow create, update: if isValidId(docId) && isValidSiteContent(incoming()) &&
+          incoming().collegeId == collegeId &&
+          isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Verified Memberships (NO Self-Escalation; Management-Only Principal Governance!) ----------
+      match /members/{uid} {
+        allow get: if isValidId(uid) && isSignedIn() && (
+          request.auth.uid == uid || isCollegeStaffOrAdmin(collegeId)
+        );
+        allow list: if isCollegeAdminOrPrincipal(collegeId) || isCollegeFaculty(collegeId);
+        // Only Management may appoint a Principal. Admin/Principal may invite non-principal members.
+        allow create: if isValidId(uid) && isVerified() &&
+          incoming().uid == uid &&
+          incoming().collegeId == collegeId &&
+          incoming().role in ['management', 'principal', 'vice_principal', 'admin', 'hod', 'faculty', 'student', 'parent', 'accountant', 'librarian', 'hostel_warden', 'transport_manager', 'placement_officer', 'admission_officer', 'exam_controller', 'hr_manager', 'staff', 'alumni'] && (
+            (incoming().role == 'principal' && (memberActive(collegeId) && memberRole(collegeId) == 'management')) ||
+            (incoming().role != 'principal' && incoming().role != 'management' && isCollegeAdminOrPrincipal(collegeId)) ||
+            (isSuperAdmin() && incoming().role in ['admin', 'management']) ||
+            (
+              uid == request.auth.uid &&
+              !exists(collegePath(collegeId)) &&
+              existsAfter(collegePath(collegeId)) &&
+              getAfter(collegePath(collegeId)).data.createdByUid == request.auth.uid &&
+              getAfter(collegePath(collegeId)).data.status == 'pending' &&
+              incoming().role == 'admin' &&
+              incoming().status == 'active'
+            ) ||
+            (
+              uid == request.auth.uid &&
+              incoming().role != 'management' &&
+              incoming().status == 'active' &&
+              'inviteId' in incoming() &&
+              isValidId(incoming().inviteId) &&
+              exists(/databases/$(database)/documents/invitations/$(incoming().inviteId)) &&
+              get(/databases/$(database)/documents/invitations/$(incoming().inviteId)).data.status == 'pending' &&
+              get(/databases/$(database)/documents/invitations/$(incoming().inviteId)).data.email == request.auth.token.email &&
+              get(/databases/$(database)/documents/invitations/$(incoming().inviteId)).data.collegeId == collegeId &&
+              get(/databases/$(database)/documents/invitations/$(incoming().inviteId)).data.role == incoming().role &&
+              getAfter(/databases/$(database)/documents/invitations/$(incoming().inviteId)).data.status == 'accepted'
+            )
+          );
+        // Users cannot elevate their own role. Only Management may replace/deactivate Principal accounts.
+        allow update: if isValidId(uid) &&
+          incoming().uid == existing().uid &&
+          incoming().collegeId == existing().collegeId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'department', 'status', 'displayName']) && (
+            (request.auth.uid == uid && incoming().role == existing().role && incoming().status == existing().status && incoming().diff(existing()).affectedKeys().hasOnly(['displayName'])) ||
+            (existing().role == 'principal' && memberActive(collegeId) && memberRole(collegeId) == 'management') ||
+            (incoming().role == 'principal' && memberActive(collegeId) && memberRole(collegeId) == 'management') ||
+            (existing().role != 'principal' && incoming().role != 'principal' && incoming().role != 'management' && isCollegeAdminOrPrincipal(collegeId))
+          );
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Private Students (DENIED to Normal Super Admin) ----------
+      match /students/{studentId} {
+        allow get: if isValidId(studentId) && isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          (collegeActive(collegeId) && memberActive(collegeId) && (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid)) ||
+          hasApprovedSupportAccess(collegeId, 'students')
+        );
+        allow list: if isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          (collegeActive(collegeId) && memberActive(collegeId) && (resource.data.ownerUid == request.auth.uid || resource.data.parentUid == request.auth.uid)) ||
+          hasApprovedSupportAccess(collegeId, 'students')
+        );
+        allow create, update: if isValidId(studentId) && isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Private Faculty (DENIED to Normal Super Admin) ----------
+      match /faculty/{facultyId} {
+        allow get, list: if isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId)
+        );
+        allow create, update: if isValidId(facultyId) && isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Individual Attendance (DENIED to Normal Super Admin) ----------
+      // Deterministic recordId convention prevents duplicate class session entries:
+      // <collegeId>_<date>_<dept>_<sem>_<sec>_<subject>_<classSession>_<studentId>
+      match /attendance/{recordId} {
+        allow get: if isValidId(recordId) && isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          (collegeActive(collegeId) && memberActive(collegeId) && (existing().studentUid == request.auth.uid || existing().parentUid == request.auth.uid)) ||
+          hasApprovedSupportAccess(collegeId, 'attendance')
+        );
+        allow list: if isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          (collegeActive(collegeId) && memberActive(collegeId) && (resource.data.studentUid == request.auth.uid || resource.data.parentUid == request.auth.uid)) ||
+          hasApprovedSupportAccess(collegeId, 'attendance')
+        );
+        allow create: if isValidId(recordId) &&
+          isValidAttendance(incoming()) &&
+          incoming().recordId == recordId &&
+          incoming().markedByUid == request.auth.uid &&
+          (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId));
+        allow update: if isValidId(recordId) &&
+          isValidAttendance(incoming()) &&
+          incoming().studentId == existing().studentId &&
+          incoming().date == existing().date &&
+          incoming().subject == existing().subject &&
+          incoming().markedByUid == existing().markedByUid &&
+          (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId));
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Admissions (Public submit, private read — DENIED to Super Admin) ----------
+      match /admissions/{appId} {
+        allow get, list: if isCollegeAdminOrPrincipal(collegeId);
+        allow create: if isValidId(appId) && isValidAdmission(incoming()) &&
+          incoming().applicationId == appId &&
+          incoming().status == 'submitted';
+        allow update: if isValidId(appId) && isValidAdmission(incoming()) &&
+          isCollegeAdminOrPrincipal(collegeId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Internal Notices (Authorized Members Only) ----------
+      match /notices/{noticeId} {
+        allow get: if isValidId(noticeId) && canReadNotice(collegeId, existing());
+        allow list: if canReadNotice(collegeId, resource.data);
+        allow create: if isValidId(noticeId) &&
+          isValidNotice(incoming()) &&
+          incoming().authorUid == request.auth.uid &&
+          (isCollegeAdminOrPrincipal(collegeId) || isCollegeFaculty(collegeId));
+        allow update: if isValidId(noticeId) &&
+          isValidNotice(incoming()) &&
+          isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Private Grievances (DENIED to Normal Super Admin) ----------
+      match /grievances/{grievanceId} {
+        allow get: if isValidId(grievanceId) && isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          existing().submittedByUid == request.auth.uid
+        );
+        allow list: if isCollegeAdminOrPrincipal(collegeId);
+        allow create: if isValidId(grievanceId) && isValidGrievance(incoming()) &&
+          incoming().status == 'open';
+        allow update: if isValidId(grievanceId) && isValidGrievance(incoming()) &&
+          isCollegeAdminOrPrincipal(collegeId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Strictly Confidential Subcollections ----------
+      match /confidential_marks/{docId} {
+        allow get: if isValidId(docId) && isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          (memberActive(collegeId) && (existing().studentUid == request.auth.uid || existing().parentUid == request.auth.uid)) ||
+          hasApprovedSupportAccess(collegeId, 'marks')
+        );
+        allow list: if isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          hasApprovedSupportAccess(collegeId, 'marks')
+        );
+        allow create, update: if isValidId(docId) &&
+          (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId));
+        allow delete: if false;
+      }
+
+      match /confidential_payroll/{docId} {
+        allow get, list: if isCollegeAdminOrPrincipal(collegeId);
+        allow create, update: if isValidId(docId) && isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      match /confidential_finance/{docId} {
+        allow get, list: if isCollegeAdminOrPrincipal(collegeId) ||
+          hasApprovedSupportAccess(collegeId, 'finance');
+        allow create, update: if isValidId(docId) && isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      match /confidential_documents/{docId} {
+        allow get, list: if isCollegeAdminOrPrincipal(collegeId) ||
+          hasApprovedSupportAccess(collegeId, 'documents');
+        allow create, update: if isValidId(docId) && isCollegeAdminOrPrincipal(collegeId);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Institutional Approval Workflows (Immutable History, Soft Archive Only) ----------
+      match /approvalRequests/{requestId} {
+        allow get: if isValidId(requestId) && isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          existing().requestedByUid == request.auth.uid
+        );
+        allow list: if isCollegeAdminOrPrincipal(collegeId);
+        allow create: if isValidId(requestId) && isVerified() && memberActive(collegeId) &&
+          incoming().requestId == requestId &&
+          incoming().collegeId == collegeId &&
+          incoming().requestedByUid == request.auth.uid &&
+          incoming().status == 'pending' &&
+          incoming().reason is string && incoming().reason.size() >= 5 && incoming().reason.size() <= 1000 &&
+          incoming().previousValue is string && incoming().updatedValue is string;
+        allow update: if isValidId(requestId) && isCollegeAdminOrPrincipal(collegeId) &&
+          incoming().requestId == existing().requestId &&
+          incoming().collegeId == existing().collegeId &&
+          incoming().requestedByUid == existing().requestedByUid &&
+          incoming().previousValue == existing().previousValue &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().status in ['approved', 'rejected', 'referred'] &&
+          incoming().decisionReason is string && incoming().decisionReason.size() >= 5 &&
+          incoming().approverUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decisionReason', 'approverUid', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: College AI Settings (No API Keys, Tenant Isolated) ----------
+      match /aiSettings/{docId} {
+        allow get: if isValidId(docId) && memberActive(collegeId);
+        allow list: if false;
+        allow create, update: if isValidId(docId) && isCollegeApprover(collegeId) &&
+          incoming().collegeId == collegeId;
+        allow delete: if false;
+      }
+
+      // ---------- Zone A/C: Campus Location Markers ----------
+      match /campusMarkers/{markerId} {
+        allow get, list: if true;
+        allow create, update, delete: if isValidId(markerId) && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          (isVerified() && memberActive(collegeId) && memberRole(collegeId) == 'transport_manager')
+        );
+      }
+
+      // ---------- Zone C: AI Generated Documents (Draft -> Approval -> Publish) ----------
+      match /generatedDocuments/{docId} {
+        allow get: if isValidId(docId) && memberActive(collegeId) && (
+          (collegeActive(collegeId) && existing().status == 'approved') ||
+          existing().createdByUid == request.auth.uid ||
+          isCollegeApprover(collegeId)
+        );
+        allow list: if memberActive(collegeId) && (
+          (collegeActive(collegeId) && resource.data.status == 'approved') ||
+          resource.data.createdByUid == request.auth.uid ||
+          isCollegeApprover(collegeId)
+        );
+        allow create: if isValidId(docId) && isVerified() && memberActive(collegeId) &&
+          incoming().collegeId == collegeId &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().status in ['draft', 'pending_approval'] &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 160;
+        allow update: if isValidId(docId) && isVerified() && memberActive(collegeId) &&
+          incoming().collegeId == existing().collegeId &&
+          incoming().createdByUid == existing().createdByUid && (
+            (existing().createdByUid == request.auth.uid && incoming().status in ['draft', 'pending_approval']) ||
+            (isCollegeApprover(collegeId) && incoming().status in ['approved', 'rejected', 'draft', 'pending_approval'])
+          );
+        allow delete: if false;
+      }
+
+      // ---------- Zone C: Assignments & Syllabus Tracking ----------
+      match /assignments/{assignmentId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update: if isValidId(assignmentId) && (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId)) &&
+          incoming().collegeId == collegeId;
+        allow delete: if isValidId(assignmentId) && (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId));
+      }
+
+      match /syllabus/{unitId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update: if isValidId(unitId) && (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId)) &&
+          incoming().collegeId == collegeId;
+        allow delete: if false;
+      }
+
+      match /marks/{markId} {
+        allow get, list: if isSignedIn() && (
+          isCollegeAdminOrPrincipal(collegeId) ||
+          isCollegeFaculty(collegeId) ||
+          (collegeActive(collegeId) && memberActive(collegeId) && resource.data.studentUid == request.auth.uid)
+        );
+        allow create, update: if isValidId(markId) && (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId)) &&
+          incoming().collegeId == collegeId;
+        allow delete: if false;
+      }
+
+      // ---------- Zone B: AI Usage Aggregate Counters (Zero PII) ----------
+      match /aiUsage/{docId} {
+        allow get, list: if isCollegeAdminOrPrincipal(collegeId) || isSuperAdmin();
+        allow create, update: if isValidId(docId) && memberActive(collegeId);
+        allow delete: if false;
+      }
+    }
+  }
+}

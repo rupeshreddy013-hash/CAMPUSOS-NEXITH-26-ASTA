@@ -1,0 +1,6 @@
+{
+  "name": "CampusOS",
+  "description": "Unified Digital Campus Platform for colleges with dynamically generated campus websites, 15 role-based ERP portals, multi-tenant Firebase security, and a role-aware AI assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

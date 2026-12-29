@@ -1,0 +1,266 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account record isolated per user ID without client-writable privilege escalation fields.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "collegeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "emailVerified": { "type": "boolean" },
+        "themePreference": { "type": "string", "enum": ["dark", "light"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "CollegeSlug": {
+      "title": "CollegeSlug",
+      "description": "Unique URL slug reservation document preventing duplicate campus slugs.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "collegeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "collegeId", "createdAt"]
+    },
+    "CollegeSummary": {
+      "title": "CollegeSummary",
+      "description": "Operational platform metadata visible to CampusOS Super Admin (no private student, faculty, or financial records).",
+      "type": "object",
+      "properties": {
+        "collegeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "type": { "type": "string", "maxLength": 80 },
+        "location": { "type": "string", "maxLength": 140 },
+        "officialEmail": { "type": "string", "maxLength": 200 },
+        "affiliation": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["pending", "active", "suspended", "rejected"] },
+        "plan": { "type": "string", "enum": ["trial", "standard", "enterprise"] },
+        "primaryColor": { "type": "string", "maxLength": 20, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "templateId": { "type": "string", "maxLength": 64 },
+        "studentCount": { "type": "integer" },
+        "facultyCount": { "type": "integer" },
+        "departmentCount": { "type": "integer" },
+        "isDemo": { "type": "boolean" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["collegeId", "name", "slug", "officialEmail", "status", "plan", "primaryColor", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "CollegePublicSite": {
+      "title": "CollegePublicSite",
+      "description": "Published or draft public website content strictly separated from private institutional data.",
+      "type": "object",
+      "properties": {
+        "collegeId": { "type": "string", "maxLength": 128 },
+        "slug": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 140 },
+        "tagline": { "type": "string", "maxLength": 220 },
+        "primaryColor": { "type": "string", "maxLength": 20 },
+        "secondaryColor": { "type": "string", "maxLength": 20 },
+        "templateId": { "type": "string", "maxLength": 64 },
+        "chairmanMessage": { "type": "string", "maxLength": 2000 },
+        "principalMessage": { "type": "string", "maxLength": 2000 },
+        "aboutText": { "type": "string", "maxLength": 2500 },
+        "visionText": { "type": "string", "maxLength": 1000 },
+        "missionText": { "type": "string", "maxLength": 1000 },
+        "showPoweredBy": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["collegeId", "slug", "name", "primaryColor", "isPublished", "updatedAt"]
+    },
+    "CollegeMember": {
+      "title": "CollegeMember",
+      "description": "Trusted tenant role assignment. Users cannot self-assign privileged roles.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "collegeId": { "type": "string", "maxLength": 128 },
+        "role": {
+          "type": "string",
+          "enum": ["management", "principal", "admin", "hod", "faculty", "student", "parent", "accountant", "librarian", "hostel_warden", "transport_manager", "placement_officer", "exam_controller", "staff", "alumni"]
+        },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["active", "invited", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "collegeId", "role", "displayName", "status", "createdAt"]
+    },
+    "StudentRecord": {
+      "title": "StudentRecord",
+      "description": "Private student record denied to normal Super Admins.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 80 },
+        "semester": { "type": "integer" },
+        "section": { "type": "string", "maxLength": 16 },
+        "attendancePct": { "type": "number" },
+        "feeStatus": { "type": "string", "enum": ["paid", "pending", "partial"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "fullName", "department", "semester", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Private class attendance entry synced between faculty, students, and principal.",
+      "type": "object",
+      "properties": {
+        "recordId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 64 },
+        "studentUid": { "type": "string", "maxLength": 128 },
+        "parentUid": { "type": "string", "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 80 },
+        "semester": { "type": "integer" },
+        "section": { "type": "string", "maxLength": 16 },
+        "classSession": { "type": "string", "maxLength": 40 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "date": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["present", "absent", "late"] },
+        "markedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recordId", "studentId", "subject", "date", "status", "markedByUid", "updatedAt"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Internal college announcement visible only to authorized members of the tenant.",
+      "type": "object",
+      "properties": {
+        "noticeId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "body": { "type": "string", "maxLength": 2000 },
+        "audience": { "type": "string", "enum": ["all", "faculty", "students", "parents"] },
+        "category": { "type": "string", "maxLength": 60 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["noticeId", "title", "body", "audience", "authorUid", "createdAt"]
+    },
+    "SupportAccessRequest": {
+      "title": "SupportAccessRequest",
+      "description": "Time-bounded, revocable, college-approved temporary access request for Super Admin troubleshooting.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "maxLength": 128 },
+        "collegeId": { "type": "string", "maxLength": 128 },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "scope": { "type": "string", "enum": ["students", "attendance", "marks", "finance", "documents"] },
+        "reason": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "denied", "revoked", "expired"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "collegeId", "requestedByUid", "scope", "reason", "status", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "AdmissionApplication": {
+      "title": "AdmissionApplication",
+      "description": "Private online admission application submitted via the public college site; readable only by college admins/principals.",
+      "type": "object",
+      "properties": {
+        "applicationId": { "type": "string", "maxLength": 128 },
+        "applicantName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "program": { "type": "string", "maxLength": 100 },
+        "score": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["submitted", "reviewed", "accepted", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["applicationId", "applicantName", "email", "program", "status", "createdAt"]
+    },
+    "Grievance": {
+      "title": "Grievance",
+      "description": "Private grievance or feedback entry denied to normal Super Admins.",
+      "type": "object",
+      "properties": {
+        "grievanceId": { "type": "string", "maxLength": 128 },
+        "submittedByUid": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 60 },
+        "subject": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["open", "in_review", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["grievanceId", "category", "subject", "description", "status", "createdAt"]
+    },
+    "Invitation": {
+      "title": "Invitation",
+      "description": "College-issued onboarding invitation enforcing non-self-selected roles.",
+      "type": "object",
+      "properties": {
+        "inviteId": { "type": "string", "maxLength": 128 },
+        "collegeId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "role": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "invitedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteId", "collegeId", "email", "role", "status", "invitedByUid", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Platform technical support ticket visible to Super Admins and requesting college.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "collegeId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 140 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "status": { "type": "string", "enum": ["open", "in_progress", "resolved"] },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "collegeId", "subject", "priority", "status", "createdByUid", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable operational audit record.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 120 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "actorUid", "action", "targetId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Private user account profile." },
+    "/superAdmins/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Server/owner-managed Super Admin allowlist (non-client-writable)." },
+    "/slugs/{slug}": { "schema": { "$ref": "#/entities/CollegeSlug" }, "description": "Publicly resolvable unique campus URL slug lock." },
+    "/platform_meta/{docId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Protected platform metadata including seed sentinel." },
+    "/supportAccessRequests/{reqId}": { "schema": { "$ref": "#/entities/SupportAccessRequest" }, "description": "Time-limited, college-approved, revocable temporary support access requests." },
+    "/supportTickets/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Platform technical support tickets." },
+    "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable administrative audit logs." },
+    "/invitations/{inviteId}": { "schema": { "$ref": "#/entities/Invitation" }, "description": "College-issued invitations for students, faculty, and admins." },
+    "/colleges/{collegeId}": { "schema": { "$ref": "#/entities/CollegeSummary" }, "description": "Operational college metadata (Zone B)." },
+    "/colleges/{collegeId}/public_site/{docId}": { "schema": { "$ref": "#/entities/CollegePublicSite" }, "description": "Published public website content (Zone A)." },
+    "/colleges/{collegeId}/site_drafts/{docId}": { "schema": { "$ref": "#/entities/CollegePublicSite" }, "description": "Unpublished website drafts editable by College Admin only (Zone C)." },
+    "/colleges/{collegeId}/members/{uid}": { "schema": { "$ref": "#/entities/CollegeMember" }, "description": "Verified tenant role memberships (Zone C)." },
+    "/colleges/{collegeId}/students/{studentId}": { "schema": { "$ref": "#/entities/StudentRecord" }, "description": "Private student records denied to normal Super Admins (Zone C)." },
+    "/colleges/{collegeId}/faculty/{facultyId}": { "schema": { "$ref": "#/entities/CollegeMember" }, "description": "Private faculty records denied to normal Super Admins (Zone C)." },
+    "/colleges/{collegeId}/attendance/{recordId}": { "schema": { "$ref": "#/entities/AttendanceRecord" }, "description": "Private individual attendance entries (Zone C)." },
+    "/colleges/{collegeId}/admissions/{appId}": { "schema": { "$ref": "#/entities/AdmissionApplication" }, "description": "Private online admission applications (Zone C)." },
+    "/colleges/{collegeId}/notices/{noticeId}": { "schema": { "$ref": "#/entities/Notice" }, "description": "Internal college announcements (Zone C)." },
+    "/colleges/{collegeId}/grievances/{grievanceId}": { "schema": { "$ref": "#/entities/Grievance" }, "description": "Private grievance submissions (Zone C)." },
+    "/colleges/{collegeId}/confidential_marks/{docId}": { "schema": { "$ref": "#/entities/StudentRecord" }, "description": "Confidential marks and transcripts (Zone C)." },
+    "/colleges/{collegeId}/confidential_payroll/{docId}": { "schema": { "$ref": "#/entities/StudentRecord" }, "description": "Confidential salary and payroll records (Zone C)." },
+    "/colleges/{collegeId}/confidential_finance/{docId}": { "schema": { "$ref": "#/entities/StudentRecord" }, "description": "Confidential detailed institutional finance (Zone C)." },
+    "/colleges/{collegeId}/confidential_documents/{docId}": { "schema": { "$ref": "#/entities/StudentRecord" }, "description": "Confidential institutional documents (Zone C)." }
+  }
+}
