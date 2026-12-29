@@ -89,6 +89,14 @@ import {
 import { StudyMaterialVaultSimulator } from '../simulators/PlatformSimulators';
 import { SubscriptionManagerPanel } from '../subscription/SubscriptionManagerPanel';
 import { resetAllSandboxData } from '../../lib/firestorePersistence';
+import { OperationalModules, resolveOperationalModule } from './OperationalModules';
+import {
+  exportRowsToCsv,
+  getEffectiveGenerationMode,
+  getVisibleCommonToolsList,
+  MAX_MODE_ROLE_SCREENS,
+} from '../../lib/erpModulesStore';
+import { GenerationMode } from '../../types/campus';
 
 interface ErpPortalWorkspaceProps {
   authMode: AuthMode;
@@ -185,12 +193,50 @@ export function ErpPortalWorkspace({
   const [attSection, setAttSection] = useState<string>('A');
   const [attAllSemSec, setAttAllSemSec] = useState<boolean>(false);
   const [attSession, setAttSession] = useState<string>('Morning 1');
-  const [attDate, setAttDate] = useState<string>('2026-12-26');
+  const [attDate, setAttDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [attSubject, setAttSubject] = useState('Data Structures');
   const [attMarks, setAttMarks] = useState<Record<string, 'present' | 'absent' | 'late'>>({});
   const [allowSessionOverwrite, setAllowSessionOverwrite] = useState(false);
   const [attSavedMsg, setAttSavedMsg] = useState('');
   const [attWarnMsg, setAttWarnMsg] = useState('');
+
+  // Default vs Max mode visibility & Student Directory filter state
+  const [modeOverride, setModeOverride] = useState<GenerationMode | null>(null);
+  const [showSimulatorPreview, setShowSimulatorPreview] = useState(false);
+  const [studentSearch, setStudentSearch] = useState('');
+  const [studentDeptFilter, setStudentDeptFilter] = useState('All');
+  const effectiveMode = getEffectiveGenerationMode(publishedSite?.generationMode, modeOverride);
+  const canSwitchMode = ['admin', 'principal', 'management', 'vice_principal'].includes(activeRole);
+  const visibleRoleScreens = useMemo(
+    () =>
+      roleMeta.screens.filter((scr) =>
+        effectiveMode === 'default' ? !MAX_MODE_ROLE_SCREENS.has(scr) : true
+      ),
+    [roleMeta.screens, effectiveMode]
+  );
+  const visibleCommonTools = useMemo(
+    () =>
+      getVisibleCommonToolsList(activeRole, effectiveMode).filter(
+        // Deduplicate AI Assistant when role already lists it in primary screens
+        (c) => !(c.id === 'ai_assistant' && visibleRoleScreens.includes('AI Assistant'))
+      ),
+    [activeRole, effectiveMode, visibleRoleScreens]
+  );
+  const filteredStudents = useMemo(
+    () =>
+      students
+        .filter((s) => studentDeptFilter === 'All' || s.department === studentDeptFilter)
+        .filter((s) =>
+          `${s.rollNo} ${s.fullName} ${s.department} ${s.email}`
+            .toLowerCase()
+            .includes(studentSearch.toLowerCase())
+        ),
+    [students, studentDeptFilter, studentSearch]
+  );
+  const studentDepartments = useMemo(
+    () => ['All', ...Array.from(new Set(students.map((s) => s.department))).sort()],
+    [students]
+  );
 
   // Attendance Shortage Calculator state
   const [calcAttended, setCalcAttended] = useState(28);
@@ -450,7 +496,7 @@ export function ErpPortalWorkspace({
   const isAiScreen = activeScreen === 'AI Assistant';
 
   const normalizedSearch = searchQuery.toLowerCase();
-  const searchHits = roleMeta.screens.filter((s) => s.toLowerCase().includes(normalizedSearch));
+  const searchHits = visibleRoleScreens.filter((s) => s.toLowerCase().includes(normalizedSearch));
 
   if (activeRole === 'principal' || activeRole === 'management') {
     return (
@@ -470,6 +516,7 @@ export function ErpPortalWorkspace({
         grievances={grievances}
         accessRequests={accessRequests}
         auditLogs={auditLogs}
+        generationMode={effectiveMode}
         showSandboxSwitcher={showSandboxSwitcher}
         onToggleTheme={onToggleTheme}
         onExitHome={onExitHome}
@@ -522,11 +569,32 @@ export function ErpPortalWorkspace({
         </div>
 
         <div className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
-          {roleMeta.screens.map((scr) => (
+          {canSwitchMode && (
+            <div className="mb-2 flex items-center justify-between rounded-xl border border-[var(--border-card)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-[10px]">
+              <span className="font-semibold text-[var(--text-muted)]">Mode</span>
+              <div className="flex gap-1">
+                {(['default', 'max'] as const).map((m) => (
+                  <button
+                    key={m}
+                    onClick={() => setModeOverride(m)}
+                    className={`rounded-md px-2 py-0.5 font-bold uppercase ${
+                      effectiveMode === m
+                        ? 'bg-[#7C3AED] text-white'
+                        : 'text-[var(--text-muted)] hover:text-white'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {visibleRoleScreens.map((scr) => (
             <button
               key={scr}
               onClick={() => {
                 setCommonView(null);
+                setShowSimulatorPreview(false);
                 setActiveScreen(scr);
                 setSidebarOpen(false);
               }}
@@ -544,42 +612,25 @@ export function ErpPortalWorkspace({
           <div className="pt-4 pb-1 px-3 text-[10px] font-bold uppercase tracking-wide text-[var(--text-muted)]">
             Common Tools
           </div>
-          {(
-            [
-              { id: 'profile', label: 'My Profile' },
-              { id: 'notifications', label: 'Notifications' },
-              { id: 'messages', label: 'Messages' },
-              { id: 'calendar', label: 'Calendar' },
-              { id: 'ai_assistant', label: 'AI Assistant' },
-              { id: 'ai_docs', label: 'Doc Studio (PDF/DOCX)' },
-              { id: 'search_hub', label: 'Search Hub' },
-              { id: 'voice_studio', label: 'Live Voice' },
-              { id: 'campus_maps', label: 'Campus Maps' },
-              { id: 'ai_intelligence', label: 'AI Intelligence' },
-              { id: 'simulators_hub', label: 'Simulators Hub (14)' },
-              { id: 'security_proof', label: 'Security Proof Lab' },
-              ...(['admin', 'principal', 'management', 'vice_principal', 'hod'].includes(activeRole)
-                ? [{ id: 'ai_settings' as CommonScreenId, label: 'AI Settings' }]
-                : []),
-              { id: 'security_settings', label: 'Security Settings' },
-              { id: 'activity_history', label: 'Activity History' },
-              { id: 'settings', label: 'Settings' },
-              { id: 'help_support', label: 'Help & Support' },
-            ] as { id: CommonScreenId; label: string }[]
-          ).map((c) => (
+          {visibleCommonTools.map((c) => (
             <button
               key={c.id}
               onClick={() => {
                 setCommonView(c.id);
                 setSidebarOpen(false);
               }}
-              className={`w-full rounded-xl px-3 py-1.5 text-left text-xs transition-colors ${
+              className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-xs transition-colors ${
                 commonView === c.id
                   ? 'bg-[#2563EB]/25 text-white font-semibold'
                   : 'text-[var(--text-muted)] hover:bg-white/5 hover:text-[var(--text-primary)]'
               }`}
             >
-              {c.label}
+              <span className="truncate">{c.label}</span>
+              {c.isMaxOnly && (
+                <span className="rounded bg-[#7C3AED]/25 px-1 py-0.5 text-[9px] font-bold text-[#C084FC]">
+                  MAX
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -1341,11 +1392,39 @@ export function ErpPortalWorkspace({
             </div>
           ) : activeScreen === 'Students' || activeScreen === 'Department Students' ? (
             <div className="campus-card overflow-x-auto">
-              <div className="flex items-center justify-between border-b border-[var(--border-card)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-card)] p-4">
                 <h2 className="text-sm font-bold flex items-center gap-2">
-                  <Users className="h-4 w-4 text-[#A855F7]" /> Student Directory ({students.length} Records)
+                  <Users className="h-4 w-4 text-[#A855F7]" /> Student Directory ({filteredStudents.length} of {students.length} Records)
                 </h2>
-                <span className="text-xs text-[#10B981]">Institutional Private Records</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    value={studentSearch}
+                    onChange={(e) => setStudentSearch(e.target.value)}
+                    placeholder="Search name, roll no, email..."
+                    className="campus-input px-3 py-1.5 text-xs"
+                  />
+                  <select
+                    value={studentDeptFilter}
+                    onChange={(e) => setStudentDeptFilter(e.target.value)}
+                    className="campus-input px-2.5 py-1.5 text-xs"
+                  >
+                    {studentDepartments.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={() =>
+                      exportRowsToCsv(
+                        `students-${activeCollege.slug}.csv`,
+                        ['Roll No', 'Name', 'Email', 'Department', 'Semester', 'Attendance %', 'CGPA', 'Fee Status'],
+                        filteredStudents.map((s) => [s.rollNo, s.fullName, s.email, s.department, s.semester, s.attendancePct, s.cgpa, s.feeStatus])
+                      )
+                    }
+                    className="campus-btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+                  >
+                    Export CSV
+                  </button>
+                </div>
               </div>
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[var(--border-card)] text-[var(--text-muted)]">
@@ -1360,21 +1439,29 @@ export function ErpPortalWorkspace({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-card)]">
-                  {students.slice(0, 25).map((s) => (
-                    <tr key={s.studentId}>
-                      <td className="px-4 py-2.5 font-mono-num">{s.rollNo}</td>
-                      <td className="px-4 py-2.5 font-semibold">{s.fullName}</td>
-                      <td className="px-4 py-2.5 text-[var(--text-secondary)]">{s.department}</td>
-                      <td className="px-4 py-2.5 font-mono-num">{s.semester}</td>
-                      <td className="px-4 py-2.5 text-right font-mono-num">{s.attendancePct}%</td>
-                      <td className="px-4 py-2.5 text-right font-mono-num">{s.cgpa}</td>
-                      <td className="px-4 py-2.5 uppercase font-semibold">
-                        <span className={s.feeStatus === 'paid' ? 'text-[#10B981]' : s.feeStatus === 'partial' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}>
-                          {s.feeStatus}
-                        </span>
+                  {filteredStudents.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                        No students match the current filter.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredStudents.map((s) => (
+                      <tr key={s.studentId}>
+                        <td className="px-4 py-2.5 font-mono-num">{s.rollNo}</td>
+                        <td className="px-4 py-2.5 font-semibold">{s.fullName}</td>
+                        <td className="px-4 py-2.5 text-[var(--text-secondary)]">{s.department}</td>
+                        <td className="px-4 py-2.5 font-mono-num">{s.semester}</td>
+                        <td className="px-4 py-2.5 text-right font-mono-num">{s.attendancePct}%</td>
+                        <td className="px-4 py-2.5 text-right font-mono-num">{s.cgpa}</td>
+                        <td className="px-4 py-2.5 uppercase font-semibold">
+                          <span className={s.feeStatus === 'paid' ? 'text-[#10B981]' : s.feeStatus === 'partial' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}>
+                            {s.feeStatus}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -1674,24 +1761,50 @@ export function ErpPortalWorkspace({
               college={activeCollege}
               student={ownStudent}
             />
-          ) : /route|vehicle|fleet|bus|transport/i.test(activeScreen) ? (
-            <LiveBusGpsSimulator college={activeCollege} />
-          ) : /exam|result|revaluation|hall/i.test(activeScreen) ? (
-            <OnlineExamHallTicketSimulator college={activeCollege} student={ownStudent} />
-          ) : /certificate/i.test(activeScreen) ? (
-            <DigitalCertificatesSimulator college={activeCollege} student={ownStudent} activeRole={activeRole} />
+          ) : resolveOperationalModule(activeScreen) ? (
+            <div className="space-y-3">
+              {effectiveMode === 'max' && (
+                <div className="flex justify-end">
+                  <button
+                    onClick={() => setShowSimulatorPreview((v) => !v)}
+                    className="campus-btn-secondary rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+                  >
+                    {showSimulatorPreview ? '← Back to Live Database Module' : 'Open Interactive Preview Simulator'}
+                  </button>
+                </div>
+              )}
+              {showSimulatorPreview && effectiveMode === 'max' ? (
+                /route|vehicle|fleet|bus|transport/i.test(activeScreen) ? (
+                  <LiveBusGpsSimulator college={activeCollege} />
+                ) : /exam|result|revaluation|hall/i.test(activeScreen) ? (
+                  <OnlineExamHallTicketSimulator college={activeCollege} student={ownStudent} />
+                ) : /certificate/i.test(activeScreen) ? (
+                  <DigitalCertificatesSimulator college={activeCollege} student={ownStudent} activeRole={activeRole} />
+                ) : /payroll|reconcil|expense|receipt|collection|scholarship|fee/i.test(activeScreen) ? (
+                  <PayrollReconciliationSimulator college={activeCollege} faculty={faculty} />
+                ) : /book|catalog|issue|return|fine|library/i.test(activeScreen) ? (
+                  <LibraryBarcodeSimulator student={ownStudent} onOpenFees={() => setActiveScreen('Fees')} />
+                ) : /room|mess|hostel|gate|outpass/i.test(activeScreen) ? (
+                  <HostelGatePassSimulator activeRole={activeRole} />
+                ) : (
+                  <PlacementDriveSimulator college={activeCollege} student={ownStudent} />
+                )
+              ) : (
+                <OperationalModules
+                  moduleKey={resolveOperationalModule(activeScreen)!}
+                  activeRole={activeRole}
+                  authMode={authMode}
+                  college={activeCollege}
+                  students={students}
+                  faculty={faculty}
+                  userName={userName}
+                />
+              )}
+            </div>
           ) : /qr|biometric/i.test(activeScreen) ? (
             <QrAttendanceScannerSimulator college={activeCollege} students={students} />
           ) : /communication|alert|sms|whatsapp/i.test(activeScreen) ? (
             <MessagingAlertSimulator college={activeCollege} />
-          ) : /payroll|reconcil|expense|receipt|collection|scholarship/i.test(activeScreen) ? (
-            <PayrollReconciliationSimulator college={activeCollege} faculty={faculty} />
-          ) : /book|catalog|issue|return|fine|library/i.test(activeScreen) ? (
-            <LibraryBarcodeSimulator student={ownStudent} onOpenFees={() => setActiveScreen('Fees')} />
-          ) : /room|mess|hostel|gate|outpass/i.test(activeScreen) ? (
-            <HostelGatePassSimulator activeRole={activeRole} />
-          ) : /drive|placement|offer|resume/i.test(activeScreen) ? (
-            <PlacementDriveSimulator college={activeCollege} student={ownStudent} />
           ) : /verification queue|seat intake|allotment/i.test(activeScreen) ? (
             <AdmissionAllotmentSimulator college={activeCollege} onOpenFees={() => setActiveScreen('Fees')} />
           ) : /study material|resource/i.test(activeScreen) ? (

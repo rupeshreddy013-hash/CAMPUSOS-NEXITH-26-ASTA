@@ -190,9 +190,7 @@ export function RoleCommandHub({
       submittedByStudent: true,
       submissionNote: `Submitted on ${new Date().toLocaleDateString('en-IN')}`,
     };
-    if (authMode !== 'real') {
-      await persistTenantAssignment(authMode, updated);
-    }
+    await persistTenantAssignment(authMode, updated);
     setAssignments((prev) => prev.map((a) => (a.assignmentId === item.assignmentId ? updated : a)));
     flash(`Marked "${item.title}" as submitted.`);
   };
@@ -424,7 +422,7 @@ export function RoleCommandHub({
             </h3>
             <form onSubmit={handleSaveMark} className="grid gap-2 sm:grid-cols-12 text-xs">
               <select value={markStudentId} onChange={(e) => setMarkStudentId(e.target.value)} className="campus-input sm:col-span-5 px-2.5 py-2">
-                {students.slice(0, 15).map((s) => (
+                {students.map((s) => (
                   <option key={s.studentId} value={s.studentId}>{s.fullName} ({s.rollNo})</option>
                 ))}
               </select>

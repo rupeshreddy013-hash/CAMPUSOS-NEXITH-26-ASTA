@@ -65,6 +65,7 @@ import { CampusMapsModule } from '../maps/CampusMapsModule';
 import { GeminiLiveVoice } from '../ai/GeminiLiveVoice';
 import { PreviewReviewToolbar } from './PreviewReviewToolbar';
 import { buildDefaultThemeFromSite, buildSiteThemeStyle } from '../../lib/brandTheme';
+import { prepareSandboxedPreviewHtml } from '../../lib/previewHtml';
 
 interface GeneratedCollegeWebsiteProps {
   site: CollegeSiteConfig;
@@ -526,7 +527,8 @@ export function GeneratedCollegeWebsite({
             <iframe
               title="Imported Website Preview"
               sandbox=""
-              srcDoc={site.importedBundle?.sanitizedHtmlPreview || ''}
+              referrerPolicy="no-referrer"
+              srcDoc={prepareSandboxedPreviewHtml(site.importedBundle?.sanitizedHtmlPreview || '', false)}
               className="h-[82vh] w-full rounded-2xl border border-[var(--border-card)] bg-white"
             />
           </section>

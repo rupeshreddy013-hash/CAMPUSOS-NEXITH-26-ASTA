@@ -81,11 +81,30 @@ export function CommonPortalViews({
   faculty = [],
   attendance = [],
 }: CommonPortalViewsProps) {
+  const msgStorageKey = `campusos_messages_v1_${collegeId}`;
   const [msgText, setMsgText] = useState('');
-  const [messages, setMessages] = useState([
-    { id: 1, from: 'Principal Office', text: 'Please review the updated exam schedule before Friday.', time: '10:15 AM' },
-    { id: 2, from: 'Academic Coordinator', text: 'Attendance registers for this week are synced.', time: 'Yesterday' },
-  ]);
+  const [messages, setMessages] = useState<{ id: number; from: string; text: string; time: string }[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(msgStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return [
+      { id: 1, from: 'Principal Office', text: 'Please review the updated exam schedule before Friday.', time: '10:15 AM' },
+      { id: 2, from: 'Academic Coordinator', text: 'Attendance registers for this week are synced.', time: 'Yesterday' },
+    ];
+  });
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem(msgStorageKey, JSON.stringify(messages.slice(-50)));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [msgStorageKey, messages]);
 
   if (screen === 'ai_assistant') {
     return (
@@ -339,7 +358,7 @@ export function CommonPortalViews({
         <div className="space-y-3 text-sm">
           <div className="rounded-xl bg-[var(--bg-surface-elevated)] p-4">
             <div className="font-semibold">Password &amp; MFA</div>
-            <p className="mt-1 text-xs text-[var(--text-muted)]">Google Sign-In MFA is enforced by Google. TOTP standalone enrollment is previewed on Auth Screen 7.</p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">Google Sign-In MFA is enforced by Google. Enable two-step verification inside your identity provider account for maximum protection.</p>
           </div>
           <div className="rounded-xl bg-[var(--bg-surface-elevated)] p-4">
             <div className="font-semibold">Active Tenant Session Isolation</div>
@@ -400,7 +419,7 @@ export function CommonPortalViews({
         <HelpCircle className="h-5 w-5 text-[#A855F7]" /> Help &amp; Support
       </h2>
       <p className="text-sm text-[var(--text-secondary)]">
-        CampusOS runs on Firebase Spark free tier (₹0 additional cost). Check the README for Emulator security test commands and deployment guidance.
+        CampusOS runs on Firebase Spark free tier with role-scoped security and persistent institutional data. Contact your College Administrator or Platform Support for account provisioning and access requests.
       </p>
     </div>
   );

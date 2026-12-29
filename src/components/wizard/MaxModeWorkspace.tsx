@@ -42,7 +42,8 @@ import {
   saveTenantSubscription,
   toLegacyFirestorePlan,
 } from '../../lib/subscriptionEngine';
-import { CampusLogo } from '../shared/CampusBrand';
+import { CampusLogo, ResilientImage } from '../shared/CampusBrand';
+import { prepareSandboxedPreviewHtml } from '../../lib/previewHtml';
 
 export interface MaxModeInput {
   collegeName: string;
@@ -171,6 +172,7 @@ export function MaxModeWorkspace({
   const [manualNotes, setManualNotes] = useState('');
   const [phase, setPhase] = useState<'idle' | 'researching' | 'ready' | 'building' | 'error'>('idle');
   const [completedStageCount, setCompletedStageCount] = useState(0);
+  const [activeStageIndex, setActiveStageIndex] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [research, setResearch] = useState<MaxResearchPayload | null>(null);
   const [copied, setCopied] = useState(false);
@@ -193,12 +195,14 @@ export function MaxModeWorkspace({
   const [studioTab, setStudioTab] = useState<'prompt' | 'data' | 'preview'>('prompt');
   const [editablePrompt, setEditablePrompt] = useState('');
   const [generatingHtml, setGeneratingHtml] = useState(false);
+  const [useProxyImages, setUseProxyImages] = useState(false);
   const [generatedSite, setGeneratedSite] = useState<{
     html: string;
     sources: Array<{ url: string; title?: string }>;
     generatedAt: string;
     blockedItems: string[];
     warnings: string[];
+    modelUsed?: string;
   } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const autoStartedRef = useRef(false);
@@ -223,14 +227,17 @@ export function MaxModeWorkspace({
     abortRef.current?.abort();
     abortRef.current = null;
     setPhase('idle');
+    setActiveStageIndex(null);
     setErrorMsg('Research cancelled.');
   };
 
   const handleStartResearch = async (forceRefresh = false) => {
     setErrorMsg('');
     setImportError('');
+    setGeneratedSite(null);
     setPhase('researching');
-    setCompletedStageCount(1);
+    setCompletedStageCount(0);
+    setActiveStageIndex(1);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -265,10 +272,14 @@ export function MaxModeWorkspace({
       setEditablePrompt(payload.maxResearch.generatedPrompt || '');
       setStudioOpen(true);
       setCompletedStageCount(6);
+      setActiveStageIndex(6);
       setPhase('ready');
+      // Automatically run stages 7 & 8 so the live preview populates with real info and photos
+      await handleGenerateLiveSite(payload, payload.maxResearch.generatedPrompt || '');
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       setErrorMsg(err instanceof Error ? err.message : 'Unable to complete deep research.');
+      setActiveStageIndex(null);
       setPhase('error');
     } finally {
       abortRef.current = null;
@@ -341,65 +352,91 @@ export function MaxModeWorkspace({
     }
   };
 
-  const handleGenerateLiveSite = async () => {
-    if (!research) return;
+  const handleGenerateLiveSite = async (
+    overrideResearch?: MaxResearchPayload,
+    overridePrompt?: string
+  ): Promise<{
+    html: string;
+    sources: Array<{ url: string; title?: string }>;
+    generatedAt: string;
+    blockedItems: string[];
+    warnings: string[];
+    modelUsed?: string;
+  } | null> => {
+    const activeResearch = overrideResearch || research;
+    if (!activeResearch) return null;
+    const promptToUse = overridePrompt ?? (editablePrompt || activeResearch.maxResearch.generatedPrompt || '');
     setErrorMsg('');
     setGeneratingHtml(true);
     setStudioOpen(true);
     setStudioTab('preview');
-    setCompletedStageCount(7);
+    setCompletedStageCount((prev) => Math.max(prev, 6));
+    setActiveStageIndex(6);
     window.setTimeout(() => {
       studioRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 60);
     try {
+      // Stage 7 complete: Direct CampusOS Composer workflow selected
+      setCompletedStageCount((prev) => Math.max(prev, 7));
+      setActiveStageIndex(7);
       const resp = await fetch('/api/max/generate-site-html', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           collegeName: input.collegeName,
           location: input.location,
-          affiliation: research.accreditation || input.affiliation,
-          officialUrl: research.sourceUrl || input.websiteUrl,
-          primaryColor: research.brandTheme.primaryColor,
-          secondaryColor: research.brandTheme.secondaryColor,
-          prompt: activePrompt,
-          photos: research.photos.slice(0, 16),
-          searchSources: research.searchSources || [],
+          affiliation: activeResearch.accreditation || input.affiliation,
+          officialUrl: activeResearch.sourceUrl || input.websiteUrl,
+          primaryColor: activeResearch.brandTheme.primaryColor,
+          secondaryColor: activeResearch.brandTheme.secondaryColor,
+          prompt: promptToUse,
+          photos: activeResearch.photos.slice(0, 16),
+          searchSources: activeResearch.searchSources || [],
           researchSummary: {
-            overview: research.overview,
-            googleSearchSummary: research.googleSearchSummary || '',
-            history: research.history,
-            vision: research.vision,
-            mission: research.mission,
-            chairmanName: research.chairmanName,
-            principalName: research.principalName,
-            accreditation: research.accreditation,
-            departments: research.departments,
-            programs: research.programs,
-            facilities: research.facilities,
-            feesOverview: research.feesOverview,
-            scholarshipsInfo: research.scholarshipsInfo,
-            placementsSummary: research.placementsSummary,
-            placementsHighlights: research.placementsHighlights,
-            achievements: research.achievements,
-            events: research.events,
-            contactEmails: research.contactEmails,
-            contactPhones: research.contactPhones,
+            overview: activeResearch.overview,
+            googleSearchSummary: activeResearch.googleSearchSummary || '',
+            history: activeResearch.history,
+            vision: activeResearch.vision,
+            mission: activeResearch.mission,
+            chairmanName: activeResearch.chairmanName,
+            principalName: activeResearch.principalName,
+            accreditation: activeResearch.accreditation,
+            departments: activeResearch.departments,
+            programs: activeResearch.programs,
+            facilities: activeResearch.facilities,
+            feesOverview: activeResearch.feesOverview,
+            scholarshipsInfo: activeResearch.scholarshipsInfo,
+            placementsSummary: activeResearch.placementsSummary,
+            placementsHighlights: activeResearch.placementsHighlights,
+            achievements: activeResearch.achievements,
+            events: activeResearch.events,
+            contactEmails: activeResearch.contactEmails,
+            contactPhones: activeResearch.contactPhones,
           },
         }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Unable to generate custom website.');
-      setGeneratedSite({
-        html: data.html,
+      if (!data.html || String(data.html).length < 200) {
+        throw new Error('Generated website HTML was empty. Please click Regenerate.');
+      }
+      const nextSite = {
+        html: String(data.html),
         sources: Array.isArray(data.sources) ? data.sources : [],
         generatedAt: data.generatedAt || new Date().toISOString(),
         blockedItems: Array.isArray(data.blockedItems) ? data.blockedItems : [],
         warnings: Array.isArray(data.warnings) ? data.warnings : [],
-      });
-      setCompletedStageCount(8);
+        modelUsed: typeof data.modelUsed === 'string' ? data.modelUsed : undefined,
+      };
+      setGeneratedSite(nextSite);
+      // Stage 8 complete: layout, content & assets validated
+      setCompletedStageCount((prev) => Math.max(prev, 8));
+      setActiveStageIndex(null);
+      return nextSite;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate custom website from Google Search.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate custom website.');
+      setActiveStageIndex(null);
+      return null;
     } finally {
       setGeneratingHtml(false);
     }
@@ -409,28 +446,45 @@ export function MaxModeWorkspace({
     if (!research) return;
     setErrorMsg('');
     setPhase('building');
-    setCompletedStageCount(7);
+    setCompletedStageCount((prev) => Math.max(prev, 6));
+    setActiveStageIndex(6);
 
     try {
       let blueprint: CustomLayoutBlueprint | undefined;
+      let activeGeneratedSite = generatedSite;
 
+      // Stage 7: workflow confirmed
+      setCompletedStageCount((prev) => Math.max(prev, 7));
+      setActiveStageIndex(7);
+
+      // Stage 8: ensure generated site HTML + validated layout blueprint exist
       if (track === 'direct-composer') {
-        const compResp = await fetch('/api/max/compose-layout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            collegeName: input.collegeName,
-            institutionType: input.institutionType,
-            photosByCategory: research.maxResearch.photosByCategory,
-            departmentsCount: research.departments.length,
-            facilitiesCount: research.facilities.length,
-            eventsCount: research.events.length,
-            photosTotal: research.photos.length,
-          }),
-        });
-        const compData = await compResp.json();
-        if (compResp.ok && compData.blueprint) {
-          blueprint = compData.blueprint as CustomLayoutBlueprint;
+        const [compResult, siteResult] = await Promise.all([
+          fetch('/api/max/compose-layout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              collegeName: input.collegeName,
+              institutionType: input.institutionType,
+              photosByCategory: research.maxResearch.photosByCategory,
+              departmentsCount: research.departments.length,
+              facilitiesCount: research.facilities.length,
+              eventsCount: research.events.length,
+              photosTotal: research.photos.length,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+          activeGeneratedSite?.html
+            ? Promise.resolve(activeGeneratedSite)
+            : handleGenerateLiveSite(research, activePrompt),
+        ]);
+
+        if (compResult?.blueprint) {
+          blueprint = compResult.blueprint as CustomLayoutBlueprint;
+        }
+        if (siteResult?.html) {
+          activeGeneratedSite = siteResult;
         }
       } else {
         blueprint = {
@@ -451,7 +505,9 @@ export function MaxModeWorkspace({
         };
       }
 
+      // Stage 8 done -> Stage 9: Connecting CampusOS Login & tenant isolation
       setCompletedStageCount(8);
+      setActiveStageIndex(8);
 
       const now = new Date().toISOString();
       const collegeId = `${input.slug}-${Date.now().toString(36).slice(-4)}`;
@@ -522,15 +578,15 @@ export function MaxModeWorkspace({
               blockedItems: importResult.blockedItems,
               sanitizedHtmlPreview: importResult.sanitizedHtmlPreview,
             }
-          : generatedSite?.html
+          : activeGeneratedSite?.html
             ? {
-                fileName: `${input.slug}-google-search-site.html`,
-                importedAt: generatedSite.generatedAt,
-                validationStatus: generatedSite.warnings.length > 0 ? 'validated-with-warnings' : 'validated',
-                validatedFiles: [`${input.slug}-google-search-site.html`],
-                warnings: generatedSite.warnings,
-                blockedItems: generatedSite.blockedItems,
-                sanitizedHtmlPreview: generatedSite.html,
+                fileName: `${input.slug}-verified-site.html`,
+                importedAt: activeGeneratedSite.generatedAt,
+                validationStatus: activeGeneratedSite.warnings.length > 0 ? 'validated-with-warnings' : 'validated',
+                validatedFiles: [`${input.slug}-verified-site.html`],
+                warnings: activeGeneratedSite.warnings,
+                blockedItems: activeGeneratedSite.blockedItems,
+                sanitizedHtmlPreview: activeGeneratedSite.html,
               }
             : undefined;
 
@@ -671,11 +727,16 @@ export function MaxModeWorkspace({
         updatedAt: now,
       });
 
-      setCompletedStageCount(10);
+      // Stage 9 complete: Tenant isolation & CampusOS Login linked -> Stage 10: Preparing private preview
+      setCompletedStageCount(9);
+      setActiveStageIndex(9);
       await onCompleteWizard(college, site, []);
+      setCompletedStageCount(10);
+      setActiveStageIndex(null);
       onOpenGeneratedSite(college.slug);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to launch preview.');
+      setActiveStageIndex(null);
       setPhase('ready');
     }
   };
@@ -735,9 +796,7 @@ export function MaxModeWorkspace({
               <ol className="space-y-2 text-xs">
                 {MAX_STAGES.map((label, idx) => {
                   const done = completedStageCount > idx;
-                  const active =
-                    (phase === 'researching' && idx === 1) ||
-                    (phase === 'building' && idx >= 7 && idx < 9);
+                  const active = !done && activeStageIndex === idx;
                   return (
                     <li
                       key={label}
@@ -945,19 +1004,34 @@ export function MaxModeWorkspace({
                           Generates a bespoke standalone website for <strong>{input.collegeName}</strong> using live Google Search facts ({(research.searchSources || []).length} sources), color ({research.brandTheme.primaryColor}), and {research.photos.length} official photos — not a pre-built template.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={generatingHtml || phase === 'building'}
-                        onClick={() => void handleGenerateLiveSite()}
-                        className="campus-btn-primary inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-bold disabled:opacity-50"
-                      >
-                        {generatingHtml ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Sparkles className="h-4 w-4" />
-                        )}
-                        {generatingHtml ? 'Building from Google Search…' : generatedSite ? 'Regenerate Website' : 'Build with Google Search'}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={generatingHtml || phase === 'building'}
+                          onClick={() => void handleGenerateLiveSite()}
+                          className="campus-btn-secondary inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold disabled:opacity-50"
+                        >
+                          {generatingHtml ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-4 w-4 text-[#C084FC]" />
+                          )}
+                          {generatingHtml ? 'Building Website…' : generatedSite ? 'Regenerate Website' : 'Build Website'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={generatingHtml || phase === 'building'}
+                          onClick={() => void buildAndLaunchPreview('direct-composer')}
+                          className="campus-btn-primary inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-bold disabled:opacity-50"
+                        >
+                          {phase === 'building' ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                          {phase === 'building' ? 'Preparing Preview…' : 'Open Private Preview →'}
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
@@ -1011,7 +1085,7 @@ export function MaxModeWorkspace({
                         />
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                           <span>
-                            Staying inside CampusOS — click <strong>Build Max Mode Inside CampusOS</strong> above to generate &amp; open the preview ready for the Solutions page.
+                            Staying inside CampusOS — click <strong>Build Website</strong> or <strong>Open Private Preview →</strong> above to generate &amp; validate your complete private preview with CampusOS Login connected.
                           </span>
                           <a
                             href={feasibility?.googleAiStudioBuildMode.launchUrl || 'https://aistudio.google.com/apps'}
@@ -1095,11 +1169,12 @@ export function MaxModeWorkspace({
                                   key={`${photo.url}_${idx}`}
                                   className="overflow-hidden rounded-lg border border-white/10 bg-[#080D1C]"
                                 >
-                                  <img
+                                  <ResilientImage
                                     src={photo.url}
                                     alt={photo.alt || `${input.collegeName} campus photo ${idx + 1}`}
+                                    proxyFallback={true}
                                     className="h-24 w-full object-cover"
-                                    loading="lazy"
+                                    fallbackTitle={photo.category || 'campus'}
                                   />
                                   <div className="truncate px-2 py-1 text-[10px] text-slate-300">
                                     {photo.category || 'campus'}
@@ -1141,7 +1216,8 @@ export function MaxModeWorkspace({
                             <iframe
                               title="CampusOS Studio Live Preview"
                               sandbox=""
-                              srcDoc={importResult.sanitizedHtmlPreview}
+                              referrerPolicy="no-referrer"
+                              srcDoc={prepareSandboxedPreviewHtml(importResult.sanitizedHtmlPreview, useProxyImages)}
                               className="h-[520px] w-full rounded-xl border border-white/15 bg-white"
                             />
                           </div>
@@ -1149,9 +1225,16 @@ export function MaxModeWorkspace({
                           <div className="space-y-2.5">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                               <span className="font-bold text-emerald-300">
-                                Custom Website Generated from Google Search ({generatedSite.sources.length} verified sources)
+                                Custom Website Ready ({generatedSite.sources.length} verified sources · {research.photos.length} photos)
                               </span>
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setUseProxyImages((p) => !p)}
+                                  className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/10"
+                                >
+                                  {useProxyImages ? 'Using Image Proxy' : 'Proxy Photos'}
+                                </button>
                                 <button
                                   type="button"
                                   disabled={generatingHtml}
@@ -1166,14 +1249,20 @@ export function MaxModeWorkspace({
                                   onClick={() => void buildAndLaunchPreview('direct-composer')}
                                   className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-[#052e16] disabled:opacity-50"
                                 >
-                                  {phase === 'building' ? 'Saving…' : 'Save & Publish to Solutions Page →'}
+                                  {phase === 'building' ? 'Saving…' : 'Open Full Private Preview →'}
                                 </button>
                               </div>
                             </div>
+                            {generatedSite.warnings.length > 0 && (
+                              <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
+                                {generatedSite.warnings.join(' · ')}
+                              </div>
+                            )}
                             <iframe
-                              title="Custom Google Search Website Preview"
+                              title="Custom College Website Preview"
                               sandbox=""
-                              srcDoc={generatedSite.html}
+                              referrerPolicy="no-referrer"
+                              srcDoc={prepareSandboxedPreviewHtml(generatedSite.html, useProxyImages)}
                               className="h-[560px] w-full rounded-xl border border-white/15 bg-white"
                             />
                             {generatedSite.sources.length > 0 && (

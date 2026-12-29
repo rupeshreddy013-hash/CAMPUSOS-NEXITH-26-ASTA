@@ -7,20 +7,24 @@ import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { getFirestore } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import fs from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Load projectId only (verifyIdToken requires NO IAM permissions)
+// Load projectId and databaseId (verifyIdToken requires NO IAM permissions)
 let firebaseProjectId = '';
+let firestoreDatabaseId = '';
 try {
   const cfgRaw = fs.readFileSync(path.join(__dirname, 'firebase-applet-config.json'), 'utf-8');
   const cfg = JSON.parse(cfgRaw);
   firebaseProjectId = cfg?.projectId || '';
+  firestoreDatabaseId = cfg?.firestoreDatabaseId || '';
 } catch {
   firebaseProjectId = '';
+  firestoreDatabaseId = '';
 }
 
 const adminApp =
@@ -1131,6 +1135,276 @@ function resolveSafeDiscoveryModel(raw?: string): string {
 const DISCOVERY_AI_MODEL = resolveSafeDiscoveryModel(
   process.env.GEMINI_DISCOVERY_MODEL || process.env.GEMINI_MODEL
 );
+const FAST_DISCOVERY_MODEL = 'gemini-3.5-flash-lite';
+let searchGroundingCooldownUntil = 0;
+
+function isQuotaOrTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /429|quota|resource_exhausted|rate.?limit|timeout/i.test(msg);
+}
+
+function upgradeCollegeAssetUrl(rawUrl: string, baseOrigin?: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' && baseOrigin) {
+      const base = new URL(baseOrigin);
+      if (base.protocol === 'https:' && parsed.hostname.replace(/^www\./i, '').toLowerCase() === base.hostname.replace(/^www\./i, '').toLowerCase()) {
+        parsed.protocol = 'https:';
+        return parsed.href;
+      }
+    }
+    return parsed.href;
+  } catch {
+    return trimmed;
+  }
+}
+
+function escapeHtmlSafe(str: unknown): string {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildRealDataCollegeHtml(params: {
+  collegeName: string;
+  location: string;
+  affiliation: string;
+  officialUrl: string;
+  primaryColor: string;
+  secondaryColor: string;
+  summary: Record<string, unknown>;
+  photos: Array<{ url: string; alt: string; category: string }>;
+  sources: Array<{ url: string; title?: string }>;
+}): string {
+  const { collegeName, location, affiliation, officialUrl, primaryColor, secondaryColor, summary, photos, sources } = params;
+  const pickStr = (k: string) => (typeof summary[k] === 'string' ? (summary[k] as string).trim() : '');
+  const pickArr = (k: string) =>
+    Array.isArray(summary[k])
+      ? (summary[k] as unknown[]).map((v) => String(v || '').trim()).filter(Boolean)
+      : [];
+
+  const overview = pickStr('overview') || `${collegeName}${location ? ` is located in ${location}` : ''}${affiliation ? ` (${affiliation})` : ''}.`;
+  const history = pickStr('history');
+  const vision = pickStr('vision');
+  const mission = pickStr('mission');
+  const chairmanName = pickStr('chairmanName');
+  const principalName = pickStr('principalName');
+  const accreditation = pickStr('accreditation') || affiliation;
+  const departments = pickArr('departments');
+  const programs = pickArr('programs');
+  const facilities = pickArr('facilities');
+  const feesOverview = pickStr('feesOverview');
+  const scholarshipsInfo = pickStr('scholarshipsInfo');
+  const placementsSummary = pickStr('placementsSummary');
+  const placementsHighlights = pickArr('placementsHighlights');
+  const achievements = pickArr('achievements');
+  const events = pickArr('events');
+  const emails = pickArr('contactEmails');
+  const phones = pickArr('contactPhones');
+
+  const logoPhoto = photos.find((p) => p.category === 'logo' && !/favicon/i.test(p.url)) || photos.find((p) => p.category === 'logo');
+  const nonLogoPhotos = photos.filter((p) => p.category !== 'logo' && !/favicon/i.test(p.url));
+  const heroPhoto =
+    nonLogoPhotos.find((p) => p.category === 'hero' || p.category === 'entrance' || p.category === 'buildings') ||
+    nonLogoPhotos[0];
+  const galleryPhotos = nonLogoPhotos.filter((p) => p.url !== heroPhoto?.url).slice(0, 12);
+
+  const sectionLinks = [
+    `<a href="#about">About</a>`,
+    departments.length || programs.length ? `<a href="#academics">Academics</a>` : '',
+    facilities.length ? `<a href="#facilities">Facilities</a>` : '',
+    placementsSummary || placementsHighlights.length ? `<a href="#placements">Placements</a>` : '',
+    galleryPhotos.length ? `<a href="#gallery">Gallery</a>` : '',
+    events.length || achievements.length ? `<a href="#updates">News</a>` : '',
+    `<a href="#contact">Contact</a>`,
+  ].filter(Boolean).join('\n      ');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>${escapeHtmlSafe(collegeName)}</title>
+  <style>
+    :root { --primary: ${escapeHtmlSafe(primaryColor)}; --secondary: ${escapeHtmlSafe(secondaryColor)}; --bg: #F8FAFC; --surface: #FFFFFF; --text: #0F172A; --muted: #475569; --border: #E2E8F0; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
+    a { color: var(--primary); text-decoration: none; }
+    .container { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+    header { background: var(--surface); border-bottom: 3px solid var(--primary); position: sticky; top: 0; z-index: 20; }
+    .nav-wrap { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 14px 0; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand img { height: 42px; width: auto; max-width: 140px; object-fit: contain; }
+    .brand-mark { height: 40px; width: 40px; border-radius: 8px; background: var(--primary); color: #fff; font-weight: 800; display: grid; place-items: center; }
+    .brand h1 { font-size: 18px; line-height: 1.2; color: var(--secondary); }
+    .brand p { font-size: 12px; color: var(--muted); }
+    nav { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
+    nav a { color: var(--text); }
+    nav a:hover { color: var(--primary); }
+    .hero { position: relative; background: linear-gradient(135deg, var(--secondary), var(--primary)); color: #fff; overflow: hidden; }
+    .hero-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0.32; }
+    .hero-inner { position: relative; padding: 76px 0 68px; max-width: 780px; }
+    .hero-tag { display: inline-block; background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.28); padding: 4px 12px; border-radius: 4px; font-size: 12px; font-weight: 600; margin-bottom: 14px; }
+    .hero h2 { font-family: Georgia, serif; font-size: clamp(28px, 4vw, 46px); line-height: 1.15; margin-bottom: 14px; }
+    .hero p { font-size: 16px; color: rgba(255,255,255,0.92); max-width: 660px; }
+    .hero-actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 24px; }
+    .btn { display: inline-block; padding: 10px 20px; border-radius: 6px; font-size: 14px; font-weight: 600; }
+    .btn-light { background: #fff; color: var(--secondary); }
+    .btn-outline { border: 1px solid rgba(255,255,255,0.6); color: #fff; }
+    section { padding: 54px 0; }
+    .section-alt { background: var(--surface); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    .sec-title { font-family: Georgia, serif; font-size: 26px; color: var(--secondary); margin-bottom: 8px; }
+    .sec-sub { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 20px; }
+    .card h3 { font-size: 15px; color: var(--secondary); margin-bottom: 6px; }
+    .card p { font-size: 14px; color: var(--muted); }
+    .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
+    .gallery-item { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .gallery-item img { width: 100%; height: 180px; object-fit: cover; display: block; }
+    .gallery-item figcaption { padding: 8px 12px; font-size: 12px; color: var(--muted); text-transform: capitalize; }
+    .list-clean { list-style: none; display: grid; gap: 8px; font-size: 14px; color: var(--text); }
+    .list-clean li { padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+    footer { background: var(--secondary); color: rgba(255,255,255,0.88); padding: 40px 0 28px; font-size: 13px; }
+    footer a { color: #93C5FD; text-decoration: underline; }
+    .sources { margin-top: 20px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.16); font-size: 12px; color: rgba(255,255,255,0.75); }
+    .sources-links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav-wrap">
+      <div class="brand">
+        ${logoPhoto ? `<img src="${escapeHtmlSafe(logoPhoto.url)}" alt="${escapeHtmlSafe(collegeName)} logo" referrerpolicy="no-referrer" />` : `<div class="brand-mark">${escapeHtmlSafe(collegeName.split(/\s+/).map((w) => w[0] || '').join('').slice(0, 2).toUpperCase())}</div>`}
+        <div>
+          <h1>${escapeHtmlSafe(collegeName)}</h1>
+          <p>${escapeHtmlSafe([location, accreditation].filter(Boolean).join(' · '))}</p>
+        </div>
+      </div>
+      <nav>${sectionLinks}</nav>
+    </div>
+  </header>
+
+  <div class="hero">
+    ${heroPhoto ? `<img class="hero-bg" src="${escapeHtmlSafe(heroPhoto.url)}" alt="${escapeHtmlSafe(heroPhoto.alt || collegeName)}" referrerpolicy="no-referrer" />` : ''}
+    <div class="container hero-inner">
+      <div class="hero-tag">${escapeHtmlSafe(accreditation || 'Higher Education Institution')}</div>
+      <h2>${escapeHtmlSafe(collegeName)}</h2>
+      <p>${escapeHtmlSafe(overview.slice(0, 320))}</p>
+      <div class="hero-actions">
+        <a class="btn btn-light" href="#academics">Explore Programs</a>
+        ${officialUrl ? `<a class="btn btn-outline" href="${escapeHtmlSafe(officialUrl)}" target="_blank" rel="noopener noreferrer">Official Website</a>` : ''}
+      </div>
+    </div>
+  </div>
+
+  <section id="about">
+    <div class="container">
+      <h2 class="sec-title">About the Institution</h2>
+      <p class="sec-sub">${escapeHtmlSafe(location || 'Verified public institutional overview')}</p>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Overview</h3>
+          <p>${escapeHtmlSafe(overview)}</p>
+          ${history ? `<p style="margin-top:12px;">${escapeHtmlSafe(history)}</p>` : ''}
+        </div>
+        <div class="card">
+          ${vision ? `<h3>Vision</h3><p>${escapeHtmlSafe(vision)}</p>` : ''}
+          ${mission ? `<h3 style="margin-top:12px;">Mission</h3><p>${escapeHtmlSafe(mission)}</p>` : ''}
+          ${(principalName || chairmanName) ? `<h3 style="margin-top:12px;">Leadership</h3><p>${escapeHtmlSafe([principalName ? `Principal: ${principalName}` : '', chairmanName ? `Chairman: ${chairmanName}` : ''].filter(Boolean).join(' · '))}</p>` : ''}
+          ${!vision && !mission && !principalName && !chairmanName ? `<h3>Accreditation &amp; Affiliation</h3><p>${escapeHtmlSafe(accreditation || 'See the official website for current accreditation details.')}</p>` : ''}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  ${(departments.length || programs.length) ? `
+  <section id="academics" class="section-alt">
+    <div class="container">
+      <h2 class="sec-title">Academics &amp; Departments</h2>
+      <p class="sec-sub">Programs and departments collected from verified institutional sources.</p>
+      <div class="grid-3">
+        ${[...departments, ...programs.filter((p) => !departments.includes(p))].slice(0, 18).map((d) => `<div class="card"><h3>${escapeHtmlSafe(d)}</h3></div>`).join('\n        ')}
+      </div>
+      ${(feesOverview || scholarshipsInfo) ? `<div class="grid-2" style="margin-top:20px;">${feesOverview ? `<div class="card"><h3>Fees Overview</h3><p>${escapeHtmlSafe(feesOverview)}</p></div>` : ''}${scholarshipsInfo ? `<div class="card"><h3>Scholarships</h3><p>${escapeHtmlSafe(scholarshipsInfo)}</p></div>` : ''}</div>` : ''}
+    </div>
+  </section>` : ''}
+
+  ${facilities.length ? `
+  <section id="facilities">
+    <div class="container">
+      <h2 class="sec-title">Campus Facilities &amp; Infrastructure</h2>
+      <ul class="list-clean" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+        ${facilities.slice(0, 18).map((f) => `<li>${escapeHtmlSafe(f)}</li>`).join('\n        ')}
+      </ul>
+    </div>
+  </section>` : ''}
+
+  ${(placementsSummary || placementsHighlights.length) ? `
+  <section id="placements" class="section-alt">
+    <div class="container">
+      <h2 class="sec-title">Placements &amp; Career Outcomes</h2>
+      ${placementsSummary ? `<p class="sec-sub" style="max-width:780px;">${escapeHtmlSafe(placementsSummary)}</p>` : ''}
+      ${placementsHighlights.length ? `<div class="grid-3">${placementsHighlights.slice(0, 9).map((h) => `<div class="card"><p>${escapeHtmlSafe(h)}</p></div>`).join('\n        ')}</div>` : ''}
+    </div>
+  </section>` : ''}
+
+  ${galleryPhotos.length ? `
+  <section id="gallery">
+    <div class="container">
+      <h2 class="sec-title">Official Campus Gallery</h2>
+      <p class="sec-sub">${galleryPhotos.length} verified photographs sourced directly from the institution.</p>
+      <div class="gallery-grid">
+        ${galleryPhotos.map((p) => `<figure class="gallery-item"><img src="${escapeHtmlSafe(p.url)}" alt="${escapeHtmlSafe(p.alt || collegeName)}" loading="lazy" referrerpolicy="no-referrer" /><figcaption>${escapeHtmlSafe((p.category || 'campus').replace(/_/g, ' '))}</figcaption></figure>`).join('\n        ')}
+      </div>
+    </div>
+  </section>` : ''}
+
+  ${(events.length || achievements.length) ? `
+  <section id="updates" class="section-alt">
+    <div class="container">
+      <h2 class="sec-title">News, Events &amp; Achievements</h2>
+      <div class="grid-2">
+        ${events.length ? `<div class="card"><h3>Recent Events</h3><ul class="list-clean" style="margin-top:10px;">${events.slice(0, 8).map((e) => `<li>${escapeHtmlSafe(e)}</li>`).join('')}</ul></div>` : ''}
+        ${achievements.length ? `<div class="card"><h3>Achievements</h3><ul class="list-clean" style="margin-top:10px;">${achievements.slice(0, 8).map((a) => `<li>${escapeHtmlSafe(a)}</li>`).join('')}</ul></div>` : ''}
+      </div>
+    </div>
+  </section>` : ''}
+
+  <footer id="contact">
+    <div class="container">
+      <div class="grid-2">
+        <div>
+          <strong style="font-size:16px;color:#fff;">${escapeHtmlSafe(collegeName)}</strong>
+          ${location ? `<p style="margin-top:6px;">${escapeHtmlSafe(location)}</p>` : ''}
+          ${accreditation ? `<p style="margin-top:4px;">${escapeHtmlSafe(accreditation)}</p>` : ''}
+        </div>
+        <div>
+          ${emails.length ? `<p>Email: ${escapeHtmlSafe(emails.join(' · '))}</p>` : ''}
+          ${phones.length ? `<p style="margin-top:4px;">Phone: ${escapeHtmlSafe(phones.join(' · '))}</p>` : ''}
+          ${officialUrl ? `<p style="margin-top:4px;">Official Portal: <a href="${escapeHtmlSafe(officialUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtmlSafe(officialUrl)}</a></p>` : ''}
+        </div>
+      </div>
+      ${sources.length || officialUrl ? `
+      <div class="sources">
+        <div>Verified Public Sources</div>
+        <div class="sources-links">
+          ${(sources.length ? sources : [{ url: officialUrl, title: officialUrl }]).slice(0, 10).map((s) => `<a href="${escapeHtmlSafe(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHtmlSafe(s.title || s.url)}</a>`).join('\n          ')}
+        </div>
+      </div>` : ''}
+    </div>
+  </footer>
+</body>
+</html>`;
+}
 
 const KNOWN_COLLEGES_DIRECTORY: {
   keywords: string[];
@@ -2459,8 +2733,9 @@ app.post('/api/max/deep-research', async (req, res) => {
   const canonicalPhotoMap = new Map<string, { url: string; alt: string; category: string; sourcePageUrl: string; attribution: string }>();
   let homepageDesc = '';
 
-  const addDeepPhoto = (p: { url: string; alt: string; pageUrl: string }) => {
-    const safe = isSafePublicHttpUrl(p.url);
+  const addDeepPhoto = (p: { url: string; alt: string; pageUrl: string }, baseOrigin?: string) => {
+    const upgraded = upgradeCollegeAssetUrl(p.url, baseOrigin || confirmedUrl || undefined);
+    const safe = isSafePublicHttpUrl(upgraded);
     if (!safe) return;
     if (/pixel|tracking|spacer|1x1|captcha|emoji|gravatar|spinner|loader|doubleclick|google-analytics|badge[-_]small/i.test(safe.href)) {
       return;
@@ -2546,8 +2821,24 @@ app.post('/api/max/deep-research', async (req, res) => {
     return { signals, extraLinks: Array.from(new Set(extraLinks)) };
   };
 
-  if (rawUrl) {
-    const safeStart = isSafePublicHttpUrl(rawUrl);
+  const addDeepPhotoBaseOrigin = (url: string, alt: string, pageUrl: string, baseOrigin: string) =>
+    addDeepPhoto({ url, alt, pageUrl }, baseOrigin);
+
+  // If no URL was supplied, try matching our verified directory first so official pages still load
+  let effectiveRawUrl = rawUrl;
+  if (!effectiveRawUrl) {
+    const lowerName = `${collegeName} ${location}`.toLowerCase();
+    const match = KNOWN_COLLEGES_DIRECTORY.find((entry) =>
+      entry.keywords.some((kw) => lowerName.includes(kw))
+    );
+    if (match) {
+      effectiveRawUrl = match.url;
+      warnings.push(`Matched verified official URL from directory: ${match.url}`);
+    }
+  }
+
+  if (effectiveRawUrl) {
+    const safeStart = isSafePublicHttpUrl(effectiveRawUrl);
     if (!safeStart) {
       res.status(400).json({ error: 'Invalid or restricted URL. Provide a public https:// college URL.' });
       return;
@@ -2565,13 +2856,15 @@ app.post('/api/max/deep-research', async (req, res) => {
       if (signals.cleanText) collectedTexts.push({ url: homeRes.finalUrl, bucket: 'home', text: signals.cleanText });
 
       const candidatePages = new Set<string>(extraLinks);
-      const sitemapRes = await safeFetchPublicHtml(`${safeStart.origin}/sitemap.xml`, 4000);
-      if (sitemapRes) {
-        const locs = sitemapRes.html.match(/<loc>([^<]+)<\/loc>/gi) || [];
-        for (const loc of locs.slice(0, 140)) {
-          const u = loc.replace(/<\/?loc>/gi, '').trim();
-          if (/about|vision|mission|chair|principal|dept|department|program|faculty|admission|fee|scholar|naac|nba|infra|lab|library|hostel|transport|sport|canteen|research|innovation|placement|recruit|achieve|alumni|event|hackathon|news|gallery/i.test(u)) {
-            candidatePages.add(u);
+      if (candidatePages.size < 6) {
+        const sitemapRes = await safeFetchPublicHtml(`${safeStart.origin}/sitemap.xml`, 4000);
+        if (sitemapRes) {
+          const locs = sitemapRes.html.match(/<loc>([^<]+)<\/loc>/gi) || [];
+          for (const loc of locs.slice(0, 140)) {
+            const u = loc.replace(/<\/?loc>/gi, '').trim();
+            if (/about|vision|mission|chair|principal|dept|department|program|faculty|admission|fee|scholar|naac|nba|infra|lab|library|hostel|transport|sport|canteen|research|innovation|placement|recruit|achieve|alumni|event|hackathon|news|gallery/i.test(u)) {
+              candidatePages.add(u);
+            }
           }
         }
       }
@@ -2617,15 +2910,17 @@ app.post('/api/max/deep-research', async (req, res) => {
         }
       }
 
-      // Fetch in polite batches of 6 to avoid overwhelming the college's server
-      for (let i = 0; i < selected.length; i += 6) {
-        const batch = selected.slice(i, i + 6);
-        const resBatch = await Promise.all(batch.map((item) => safeFetchPublicHtml(item.url, 7000)));
+      // Fetch in polite batches of 3 with 15s timeout so slower university servers don't drop connections
+      const crawlCap = Math.min(selected.length, 9);
+      for (let i = 0; i < crawlCap; i += 3) {
+        const batch = selected.slice(i, i + 3);
+        const resBatch = await Promise.all(batch.map((item) => safeFetchPublicHtml(item.url, 15_000)));
         resBatch.forEach((sub, idx) => {
           if (!sub) return;
           pagesInspected += 1;
           discoveredUrls.push(sub.finalUrl);
           const { signals: subSignals } = extractDeepLinksAndImages(sub.html, sub.finalUrl, safeStart.origin);
+          subSignals.photos.forEach((ph) => addDeepPhotoBaseOrigin(ph.url, ph.alt, ph.sourcePageUrl, safeStart.origin));
           if (subSignals.cleanText) {
             collectedTexts.push({
               url: sub.finalUrl,
@@ -2655,19 +2950,19 @@ app.post('/api/max/deep-research', async (req, res) => {
       );
     });
 
-  // Always run Google Search grounding so real verified institutional facts & citations are pulled from Google Search
+  // Try live Google Search grounding when not in quota cooldown
   let groundedSummary = '';
   const searchSourcesMap = new Map<string, { url: string; title?: string }>();
-  if (aiClient) {
+  if (aiClient && Date.now() >= searchGroundingCooldownUntil) {
     try {
       const sr = await withTimeout(
         aiClient.interactions.create({
-          model: DISCOVERY_AI_MODEL,
+          model: FAST_DISCOVERY_MODEL,
           input: `Search Google and gather verified, up-to-date public facts for "${collegeName}"${location ? ` in ${location}` : ''}${affiliation ? ` (${affiliation})` : ''}${confirmedUrl ? `, official site: ${confirmedUrl}` : ''}. Cover: official full name, year established, overview & history, vision & mission, accreditation/rankings (NAAC/NBA/NIRF/AICTE/UGC), leadership (principal/director/chairman), departments & courses (UG/PG), admission process & fees/scholarships, campus infrastructure (labs, library, hostel, transport, sports, cafeteria), research & innovation, placement statistics & top recruiters, notable achievements/alumni, upcoming/recent events, and official contact details/address/phone/email. Never invent facts.`,
           tools: [{ type: 'google_search' }],
           store: false,
         }),
-        22_000
+        12_000
       );
       groundedSummary = sanitizeUntrustedText(sr.output_text || '', 4500);
       for (const step of sr.steps ?? []) {
@@ -2686,29 +2981,63 @@ app.post('/api/max/deep-research', async (req, res) => {
       for (const src of searchSourcesMap.values()) {
         if (!discoveredUrls.includes(src.url)) discoveredUrls.push(src.url);
       }
-    } catch {
-      warnings.push('Google Search grounding hit a temporary quota or timeout limit.');
+    } catch (err) {
+      if (isQuotaOrTimeoutError(err)) {
+        searchGroundingCooldownUntil = Date.now() + 5 * 60_000;
+        warnings.push('Live Google Search grounding is temporarily quota-limited; extracted verified facts from the official website pages instead.');
+      } else {
+        warnings.push('Google Search grounding was unavailable; used official crawled pages.');
+      }
     }
+  } else if (aiClient) {
+    warnings.push('Live Google Search grounding is temporarily quota-limited; extracted verified facts from the official website pages.');
   }
   const searchSources = Array.from(searchSourcesMap.values());
+
+  // Fallback to Wikipedia public summary when no website text or grounded search returned
+  if (!groundedSummary && collectedTexts.length === 0) {
+    try {
+      const wikiRes = await safeFetchPublicResponse(
+        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(collegeName)}`,
+        6000,
+        'application/json'
+      );
+      if (wikiRes && wikiRes.resp.ok) {
+        const wiki = (await wikiRes.resp.json()) as { extract?: string; content_urls?: { desktop?: { page?: string } }; thumbnail?: { source?: string }; title?: string };
+        if (wiki.extract && wiki.extract.toLowerCase().includes(collegeName.split(/\s+/)[0].toLowerCase())) {
+          groundedSummary = sanitizeUntrustedText(wiki.extract, 2400);
+          const wikiUrl = wiki.content_urls?.desktop?.page;
+          if (wikiUrl) {
+            searchSourcesMap.set(wikiUrl, { url: wikiUrl, title: wiki.title || 'Wikipedia' });
+            if (!discoveredUrls.includes(wikiUrl)) discoveredUrls.push(wikiUrl);
+          }
+          if (wiki.thumbnail?.source) {
+            addDeepPhoto({ url: wiki.thumbnail.source, alt: wiki.title || collegeName, pageUrl: wikiUrl || confirmedUrl || 'https://en.wikipedia.org' });
+          }
+        }
+      }
+    } catch {
+      // Optional public fallback
+    }
+  }
 
   const compactEvidence = [
     confirmedUrl ? `OFFICIAL URL: ${confirmedUrl}` : '',
     homepageDesc ? `META: ${sanitizeUntrustedText(homepageDesc, 400)}` : '',
-    groundedSummary ? `[GOOGLE SEARCH GROUNDED RESEARCH]\n${groundedSummary.slice(0, 3800)}` : '',
-    ...collectedTexts.slice(0, 12).map((t) => `[${t.bucket.toUpperCase()} ${t.url}] ${t.text.slice(0, 620)}`),
+    groundedSummary ? `[PUBLIC RESEARCH SUMMARY]\n${groundedSummary.slice(0, 3800)}` : '',
+    ...collectedTexts.slice(0, 14).map((t) => `[${t.bucket.toUpperCase()} ${t.url}] ${t.text.slice(0, 750)}`),
     manualNotes ? `[ADMIN NOTES] ${manualNotes.slice(0, 1500)}` : '',
   ]
     .filter(Boolean)
     .join('\n')
-    .slice(0, 13_500);
+    .slice(0, 14_500);
 
   let structured: Record<string, unknown> = {};
   if (aiClient && compactEvidence.length > 40) {
     try {
       const synth = await withTimeout(
         aiClient.interactions.create({
-          model: DISCOVERY_AI_MODEL,
+          model: FAST_DISCOVERY_MODEL,
           input: `Extract ONLY verified institutional facts for "${collegeName}" strictly from the evidence below. Do NOT invent names, numbers, salaries, rankings, or events. Leave unsupported strings "" and unsupported arrays []. Return strict JSON.\n\nEVIDENCE:\n${compactEvidence}`,
           store: false,
           response_format: {
@@ -2744,11 +3073,11 @@ app.post('/api/max/deep-research', async (req, res) => {
             },
           },
         }),
-        32_000
+        22_000
       );
       structured = JSON.parse((synth.output_text || '{}').replace(/```json|```/g, '').trim());
     } catch {
-      warnings.push('AI structured summary reached a temporary free-tier limit or timeout; all crawled sources and photos were preserved.');
+      warnings.push('AI structured summary timed out; all crawled sources and photos were preserved.');
       structured = {};
     }
   }
@@ -2772,14 +3101,15 @@ app.post('/api/max/deep-research', async (req, res) => {
     photoCounts[ph.category] = (photoCounts[ph.category] || 0) + 1;
   }
 
-  const logoCandidates = allPhotos.filter((p) => p.category === 'logo');
+  const logoCandidates = allPhotos.filter((p) => p.category === 'logo' || /logo|crest|emblem/i.test(p.url));
   const logoUrl =
-    logoCandidates.find((p) => !/naac|nba|aicte|nirf|iso|autonomous|badge/i.test(`${p.url} ${p.alt}`))?.url ||
+    logoCandidates.find((p) => !/favicon|apple-touch-icon|naac|nba|aicte|nirf|iso|autonomous|badge/i.test(`${p.url} ${p.alt}`))?.url ||
+    logoCandidates.find((p) => !/favicon|apple-touch-icon/i.test(p.url))?.url ||
     logoCandidates[0]?.url ||
     '';
   const heroImage =
-    allPhotos.find((p) => (p.category === 'hero' || p.category === 'entrance' || p.category === 'buildings') && !/naac|nba|aicte|logo/i.test(p.url))?.url ||
-    allPhotos.find((p) => p.category !== 'logo')?.url ||
+    allPhotos.find((p) => (p.category === 'hero' || p.category === 'entrance' || p.category === 'buildings') && !/naac|nba|aicte|logo|favicon|badge|icon/i.test(p.url))?.url ||
+    allPhotos.find((p) => p.category !== 'logo' && !/favicon|logo|badge|icon/i.test(p.url))?.url ||
     '';
 
   const brandTheme = {
@@ -2905,7 +3235,7 @@ app.post('/api/max/deep-research', async (req, res) => {
         'Powered by live Google Search grounding and the built-in CampusOS Studio website generator inside CampusOS.',
       retrievedAt,
       warnings,
-      modelUsed: DISCOVERY_AI_MODEL,
+      modelUsed: FAST_DISCOVERY_MODEL,
       searchSourcesCount: searchSources.length,
     },
   };
@@ -2930,21 +3260,23 @@ app.post('/api/max/generate-site-html', async (req, res) => {
   const brandSecondary = /^#[0-9a-f]{3,8}$/i.test(String(req.body?.secondaryColor || '')) ? String(req.body.secondaryColor) : '#0F172A';
   const researchContext = sanitizeUntrustedText(JSON.stringify(req.body?.researchSummary || {}), 11000);
   const rawPhotos = Array.isArray(req.body?.photos) ? req.body.photos : [];
+  if (officialUrl) registerVerifiedHost(officialUrl);
   const safePhotos = rawPhotos
     .slice(0, 16)
-    .map((p: { url?: string; alt?: string; category?: string }) => ({
-      url: isSafePublicHttpUrl(String(p?.url || ''))?.href || '',
-      alt: sanitizeUntrustedText(String(p?.alt || collegeName), 100),
-      category: sanitizeUntrustedText(String(p?.category || 'campus'), 40),
-    }))
+    .map((p: { url?: string; alt?: string; category?: string }) => {
+      const upgraded = upgradeCollegeAssetUrl(String(p?.url || ''), officialUrl || undefined);
+      const valid = isSafePublicHttpUrl(upgraded)?.href || '';
+      if (valid) registerVerifiedHost(valid);
+      return {
+        url: valid,
+        alt: sanitizeUntrustedText(String(p?.alt || collegeName), 100),
+        category: sanitizeUntrustedText(String(p?.category || 'campus'), 40),
+      };
+    })
     .filter((p: { url: string }) => Boolean(p.url));
 
   if (collegeName.length < 3) {
     res.status(400).json({ error: 'College name is required to generate the website.' });
-    return;
-  }
-  if (!aiClient) {
-    res.status(503).json({ error: 'AI service is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.' });
     return;
   }
 
@@ -2963,8 +3295,11 @@ app.post('/api/max/generate-site-html', async (req, res) => {
       );
     });
 
-  // Collect fresh Google Search sources while generating so the website stays 100% grounded in real facts
+  // Collect verified sources (never drop existing crawled/search URLs)
   const searchSourcesMap = new Map<string, { url: string; title?: string }>();
+  if (officialUrl && isSafePublicHttpUrl(officialUrl)) {
+    searchSourcesMap.set(officialUrl, { url: officialUrl, title: `${collegeName} Official Website` });
+  }
   const rawExistingSources = Array.isArray(req.body?.searchSources) ? req.body.searchSources : [];
   for (const s of rawExistingSources) {
     if (s && typeof s.url === 'string' && isSafePublicHttpUrl(s.url)) {
@@ -2976,16 +3311,14 @@ app.post('/api/max/generate-site-html', async (req, res) => {
     .map((p: { url: string; alt: string; category: string }) => `- [${p.category}] ${p.url} (alt: "${p.alt}")`)
     .join('\n');
 
-  const systemInstruction = `You are a senior web designer building a UNIQUE, bespoke, publication-grade public college website as a single self-contained HTML5 document (inline <style> only, NO <script> tags, NO inline event handlers like onclick/onload, NO external CSS frameworks). Design every layout section specifically for the college's identity, academic profile, colors, and real facts from Google Search. Never output placeholder text or lorem ipsum. Never invent fake rankings, salaries, or faculty names not backed by the provided facts or Google Search. Keep WCAG AA contrast, clean responsive CSS grid/flexbox, crisp typography (system-ui / Georgia editorial pairing), sticky-style clean header with anchor navigation, hero section using real campus photo if available, verified Google Search highlights, departments/programs, leadership, campus facilities, placements/recruiters, real photo gallery (only using the exact provided URLs), admissions & contact footer, and a grounded Sources & References footer strip with clickable https:// links.`;
+  const systemInstruction = `You are a senior web designer building a UNIQUE, bespoke, publication-grade public college website as a single self-contained HTML5 document (inline <style> only, NO <script> tags, NO inline event handlers like onclick/onload, NO external CSS frameworks). Include <meta name="referrer" content="no-referrer"> in <head> and referrerpolicy="no-referrer" on every <img>. Design every layout section specifically for the college's identity, academic profile, colors, and verified facts provided. Never output placeholder text or lorem ipsum. Never invent fake rankings, salaries, or faculty names not backed by the provided facts. Keep WCAG AA contrast, clean responsive CSS grid/flexbox, crisp typography (system-ui / Georgia editorial pairing), clean header with anchor navigation, hero section using real campus photo if available, departments/programs, leadership, campus facilities, placements/recruiters, real photo gallery (only using the exact provided URLs), admissions & contact footer, and a grounded Sources & References footer strip with clickable https:// links.`;
 
   const userPrompt = `Build a complete, bespoke, responsive standalone HTML5 website for "${collegeName}"${location ? ` (${location})` : ''}${affiliation ? ` — ${affiliation}` : ''}.
-Official URL: ${officialUrl || 'Use Google Search to verify'}
+Official URL: ${officialUrl || 'N/A'}
 Brand Colors: Primary ${brandPrimary}, Secondary ${brandSecondary}
 
-Use Google Search to fill in any missing real, publicly verified facts (established year, accreditation, programs, campus highlights, placements, leadership, contact details) and include those verified source links in the Sources footer.
-
-Verified Real Photos (USE ONLY THESE EXACT URLs in <img> tags with object-cover & loading="lazy"; if none are listed, design tasteful pure CSS typographic/geometric visual blocks instead of broken URLs):
-${photoLines || '(No external photos scraped — use crisp editorial CSS visual panels.)'}
+Verified Real Photos (USE ONLY THESE EXACT URLs in <img> tags with object-cover, loading="lazy", and referrerpolicy="no-referrer"; if none are listed, design tasteful pure CSS typographic/geometric visual blocks instead of broken URLs):
+${photoLines || '(No external photos discovered — use crisp editorial CSS visual panels.)'}
 
 Structured Research Collected:
 ${researchContext}
@@ -2995,16 +3328,22 @@ ${customPrompt.slice(0, 2600)}
 
 Output ONLY raw valid HTML starting with <!DOCTYPE html> and ending with </html>. Do NOT wrap in markdown code fences. Do NOT include any <script> tags.`;
 
-  try {
+  const warnings: string[] = [];
+  let rawHtml = '';
+
+  const runGenerateInteraction = async (useGoogleSearch: boolean) => {
+    if (!aiClient) throw new Error('no-ai-client');
     const interaction = await withTimeout(
       aiClient.interactions.create({
-        model: DISCOVERY_AI_MODEL,
+        model: FAST_DISCOVERY_MODEL,
         system_instruction: systemInstruction,
-        input: userPrompt,
-        tools: [{ type: 'google_search' }],
+        input: useGoogleSearch
+          ? `${userPrompt}\n\nUse Google Search to enrich any missing verified facts and cite sources.`
+          : userPrompt,
+        ...(useGoogleSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
         store: false,
       }),
-      55_000
+      useGoogleSearch ? 14_000 : 28_000
     );
 
     for (const step of interaction.steps ?? []) {
@@ -3020,52 +3359,83 @@ Output ONLY raw valid HTML starting with <!DOCTYPE html> and ending with </html>
         }
       }
     }
+    return String(interaction.output_text || '').trim();
+  };
 
-    let rawHtml = String(interaction.output_text || '').trim();
-    rawHtml = rawHtml.replace(/^```html\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
-    const docStart = rawHtml.search(/<!doctype\s+html|<html/i);
-    if (docStart > 0) rawHtml = rawHtml.slice(docStart);
-    if (!rawHtml || rawHtml.length < 200) {
-      res.status(502).json({ error: 'Studio generator returned an empty document. Please click retry.' });
-      return;
+  if (aiClient && Date.now() >= searchGroundingCooldownUntil) {
+    try {
+      rawHtml = await runGenerateInteraction(true);
+    } catch (err) {
+      if (isQuotaOrTimeoutError(err)) {
+        searchGroundingCooldownUntil = Date.now() + 5 * 60_000;
+        warnings.push('Live Google Search grounding hit quota limits; generated using verified crawled college data and official photos.');
+      }
     }
-
-    const blockedItems: string[] = [];
-    const warnings: string[] = [];
-    if (/<script[\s\S]*?>/i.test(rawHtml)) {
-      blockedItems.push('Removed <script> tags');
-      rawHtml = rawHtml.replace(/<script[\s\S]*?<\/script>/gi, '');
-    }
-    if (/\son[a-z]+\s*=/gi.test(rawHtml)) {
-      blockedItems.push('Removed inline event handlers');
-      rawHtml = rawHtml.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-    }
-    if (/javascript:/gi.test(rawHtml)) {
-      blockedItems.push('Removed javascript: URLs');
-      rawHtml = rawHtml.replace(/javascript:/gi, '#blocked:');
-    }
-    if (/<iframe[\s\S]*?>/gi.test(rawHtml)) {
-      blockedItems.push('Removed nested <iframe> tags');
-      rawHtml = rawHtml.replace(/<iframe[\s\S]*?<\/iframe>/gi, '');
-    }
-    if (blockedItems.length > 0) {
-      warnings.push('Generated preview runs in a script-free sandbox.');
-    }
-
-    res.json({
-      html: rawHtml.slice(0, 220_000),
-      sources: Array.from(searchSourcesMap.values()),
-      modelUsed: DISCOVERY_AI_MODEL,
-      generatedAt: new Date().toISOString(),
-      blockedItems,
-      warnings,
-    });
-  } catch (err) {
-    const msg = err instanceof Error && err.message === 'timeout'
-      ? 'Google Search website generation timed out. Please try again.'
-      : 'Unable to generate custom website from Google Search right now. Please retry.';
-    res.status(502).json({ error: msg });
+  } else if (aiClient) {
+    warnings.push('Live Google Search grounding is temporarily quota-limited; generated using verified crawled college data and official photos.');
   }
+
+  if (!rawHtml && aiClient) {
+    try {
+      rawHtml = await runGenerateInteraction(false);
+    } catch {
+      warnings.push('AI composer timed out; rendered complete structured website from verified college facts and photos.');
+    }
+  }
+
+  rawHtml = rawHtml.replace(/^```html\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+  const docStart = rawHtml.search(/<!doctype\s+html|<html/i);
+  if (docStart > 0) rawHtml = rawHtml.slice(docStart);
+
+  // If AI output was missing or too short, render a rich complete HTML5 site from the real researched facts & photos
+  let usedFallbackRenderer = false;
+  if (!rawHtml || rawHtml.length < 400 || !/<body/i.test(rawHtml)) {
+    usedFallbackRenderer = true;
+    rawHtml = buildRealDataCollegeHtml({
+      collegeName,
+      location,
+      affiliation,
+      officialUrl,
+      primaryColor: brandPrimary,
+      secondaryColor: brandSecondary,
+      summary: (req.body?.researchSummary && typeof req.body.researchSummary === 'object' ? req.body.researchSummary : {}) as Record<string, unknown>,
+      photos: safePhotos,
+      sources: Array.from(searchSourcesMap.values()),
+    });
+  }
+
+  const blockedItems: string[] = [];
+  if (/<script[\s\S]*?>/i.test(rawHtml)) {
+    blockedItems.push('Removed <script> tags');
+    rawHtml = rawHtml.replace(/<script[\s\S]*?<\/script>/gi, '');
+  }
+  if (/\son[a-z]+\s*=/gi.test(rawHtml)) {
+    blockedItems.push('Removed inline event handlers');
+    rawHtml = rawHtml.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  }
+  if (/javascript:/gi.test(rawHtml)) {
+    blockedItems.push('Removed javascript: URLs');
+    rawHtml = rawHtml.replace(/javascript:/gi, '#blocked:');
+  }
+  if (/<iframe[\s\S]*?>/gi.test(rawHtml)) {
+    blockedItems.push('Removed nested <iframe> tags');
+    rawHtml = rawHtml.replace(/<iframe[\s\S]*?<\/iframe>/gi, '');
+  }
+  if (blockedItems.length > 0) {
+    warnings.push('Generated preview runs in a script-free sandbox.');
+  }
+  if (!/<meta[^>]+name=["']referrer["']/i.test(rawHtml) && /<head[^>]*>/i.test(rawHtml)) {
+    rawHtml = rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n  <meta name="referrer" content="no-referrer" />`);
+  }
+
+  res.json({
+    html: rawHtml.slice(0, 220_000),
+    sources: Array.from(searchSourcesMap.values()),
+    modelUsed: usedFallbackRenderer ? 'structured-verified-renderer' : FAST_DISCOVERY_MODEL,
+    generatedAt: new Date().toISOString(),
+    blockedItems,
+    warnings,
+  });
 });
 
 // 3. Direct CampusOS Custom Layout Composer (Gemini API — accurately labeled separate from Google AI Studio Build Mode)
@@ -3105,7 +3475,7 @@ Pick one heroStyle from ["full-bleed-banner","editorial-split","stats-showcase",
 
     const interaction = await Promise.race([
       aiClient.interactions.create({
-        model: DISCOVERY_AI_MODEL,
+        model: FAST_DISCOVERY_MODEL,
         input: prompt,
         store: false,
         response_format: {
@@ -3125,7 +3495,7 @@ Pick one heroStyle from ["full-bleed-banner","editorial-split","stats-showcase",
           },
         },
       }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 14_000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
     ]);
 
     const parsed = JSON.parse((interaction.output_text || '{}').replace(/```json|```/g, '').trim());
@@ -3649,6 +4019,40 @@ app.put('/api/db/state', express.json({ limit: '6mb' }), async (req, res) => {
   }
 });
 
+async function authorizePortalOpsTenant(
+  authInfo: { authenticated: boolean; uid: string; isSuperAdmin: boolean },
+  collegeId: string,
+  sandboxAllowed: boolean
+): Promise<{ allowed: boolean; status: number; scope: 'verified' | 'sandbox_demo'; error?: string }> {
+  if (sandboxAllowed) {
+    return { allowed: true, status: 200, scope: 'sandbox_demo' };
+  }
+  if (!authInfo.authenticated) {
+    return { allowed: false, status: 401, scope: 'verified', error: 'Authentication required to access college portal records.' };
+  }
+  if (authInfo.isSuperAdmin) {
+    return { allowed: true, status: 200, scope: 'verified' };
+  }
+  if (!adminApp) {
+    return { allowed: false, status: 403, scope: 'verified', error: 'Tenant membership verification unavailable. Access denied.' };
+  }
+  try {
+    const adminDb = firestoreDatabaseId
+      ? getFirestore(adminApp, firestoreDatabaseId)
+      : getFirestore(adminApp);
+    const memberSnap = await adminDb
+      .doc(`colleges/${collegeId}/members/${authInfo.uid}`)
+      .get();
+    if (memberSnap.exists && memberSnap.data()?.status === 'active') {
+      return { allowed: true, status: 200, scope: 'verified' };
+    }
+    return { allowed: false, status: 403, scope: 'verified', error: 'Forbidden: you are not an active member of this institution.' };
+  } catch {
+    // Fail-closed: never allow cross-tenant access when membership cannot be verified
+    return { allowed: false, status: 403, scope: 'verified', error: 'Forbidden: unable to verify institutional membership.' };
+  }
+}
+
 app.get('/api/db/portal-ops/:collegeId', async (req, res) => {
   const collegeId = String(req.params.collegeId || '').trim();
   if (!SAFE_TENANT_ID.test(collegeId)) {
@@ -3658,8 +4062,9 @@ app.get('/api/db/portal-ops/:collegeId', async (req, res) => {
   const authInfo = await verifyDbAuth(req);
   const sandboxAllowed =
     req.headers['x-campusos-sandbox'] === '1' && KNOWN_DEMO_TENANT_IDS.has(collegeId);
-  if (!authInfo.authenticated && !sandboxAllowed) {
-    res.status(401).json({ error: 'Authentication required to read college portal records.' });
+  const authz = await authorizePortalOpsTenant(authInfo, collegeId, sandboxAllowed);
+  if (!authz.allowed) {
+    res.status(authz.status).json({ error: authz.error });
     return;
   }
   const dbEnv = readDbFromDisk();
@@ -3667,7 +4072,7 @@ app.get('/api/db/portal-ops/:collegeId', async (req, res) => {
   res.json({
     collegeId,
     initialized: Boolean(entry),
-    scope: authInfo.authenticated ? 'verified' : 'sandbox_demo',
+    scope: authz.scope,
     ops: entry?.ops || null,
     updatedAt: entry?.updatedAt || null,
   });
@@ -3682,8 +4087,9 @@ app.put('/api/db/portal-ops/:collegeId', express.json({ limit: '2mb' }), async (
   const authInfo = await verifyDbAuth(req);
   const sandboxAllowed =
     req.headers['x-campusos-sandbox'] === '1' && KNOWN_DEMO_TENANT_IDS.has(collegeId);
-  if (!authInfo.authenticated && !sandboxAllowed) {
-    res.status(401).json({ error: 'Authentication required to update college portal records.' });
+  const authz = await authorizePortalOpsTenant(authInfo, collegeId, sandboxAllowed);
+  if (!authz.allowed) {
+    res.status(authz.status).json({ error: authz.error });
     return;
   }
   const parsed = PortalOpsPayloadSchema.safeParse(req.body);

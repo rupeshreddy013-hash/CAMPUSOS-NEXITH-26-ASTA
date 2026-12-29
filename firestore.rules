@@ -335,9 +335,10 @@ service cloud.firestore {
         (isCollegeAdminOrPrincipal(incoming().collegeId) || isSuperAdmin());
       allow update: if isValidId(inviteId) && isVerified() &&
         existing().status == 'pending' &&
-        incoming().status == 'accepted' &&
-        existing().email == request.auth.token.email &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']) && (
+          (incoming().status == 'accepted' && existing().email == request.auth.token.email) ||
+          (incoming().status == 'revoked' && isCollegeAdminOrPrincipal(existing().collegeId))
+        );
       allow delete: if false;
     }
 
@@ -532,8 +533,9 @@ service cloud.firestore {
           existing().submittedByUid == request.auth.uid
         );
         allow list: if isCollegeAdminOrPrincipal(collegeId);
-        allow create: if isValidId(grievanceId) && isValidGrievance(incoming()) &&
-          incoming().status == 'open';
+        allow create: if isValidId(grievanceId) && isSignedIn() && isValidGrievance(incoming()) &&
+          incoming().status == 'open' &&
+          (!('submittedByUid' in incoming()) || incoming().submittedByUid == request.auth.uid);
         allow update: if isValidId(grievanceId) && isValidGrievance(incoming()) &&
           isCollegeAdminOrPrincipal(collegeId) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['status']);
@@ -668,7 +670,10 @@ service cloud.firestore {
         allow get, list: if isSignedIn() && (
           isCollegeAdminOrPrincipal(collegeId) ||
           isCollegeFaculty(collegeId) ||
-          (collegeActive(collegeId) && memberActive(collegeId) && resource.data.studentUid == request.auth.uid)
+          (collegeActive(collegeId) && memberActive(collegeId) && (
+            resource.data.studentUid == request.auth.uid ||
+            resource.data.parentUid == request.auth.uid
+          ))
         );
         allow create, update: if isValidId(markId) && (isCollegeFaculty(collegeId) || isCollegeAdminOrPrincipal(collegeId)) &&
           incoming().collegeId == collegeId;
@@ -680,6 +685,108 @@ service cloud.firestore {
         allow get, list: if isCollegeAdminOrPrincipal(collegeId) || isSuperAdmin();
         allow create, update: if isValidId(docId) && memberActive(collegeId);
         allow delete: if false;
+      }
+
+      // ---------- Zone C: Operational ERP Modules (Tenant-Isolated, Role-Scoped, Denied to Super Admin) ----------
+      function hasCollegeRole(cid, allowed) {
+        return isVerified() && memberActive(cid) && memberRole(cid) in allowed;
+      }
+
+      // Library
+      match /libraryBooks/{bookId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(bookId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'librarian']);
+      }
+      match /libraryLoans/{loanId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'librarian']) ||
+          (memberActive(collegeId) && resource.data.borrowerId == request.auth.uid);
+        allow create, update, delete: if isValidId(loanId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'librarian']);
+      }
+
+      // Transport
+      match /transportVehicles/{vehicleId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(vehicleId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'transport_manager']);
+      }
+      match /transportRoutes/{routeId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(routeId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'transport_manager']);
+      }
+      match /transportAssignments/{assignId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'transport_manager']) ||
+          (memberActive(collegeId) && resource.data.studentId == request.auth.uid);
+        allow create, update, delete: if isValidId(assignId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'transport_manager']);
+      }
+
+      // Hostel
+      match /hostelRooms/{roomId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(roomId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'hostel_warden']);
+      }
+      match /hostelComplaints/{complaintId} {
+        allow get, list: if memberActive(collegeId);
+        allow create: if isValidId(complaintId) && memberActive(collegeId) && incoming().status == 'open';
+        allow update, delete: if isValidId(complaintId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'hostel_warden']);
+      }
+
+      // Examinations
+      match /examSchedules/{scheduleId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(scheduleId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'exam_controller', 'hod']);
+      }
+      match /examMarks/{markId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'exam_controller', 'hod', 'faculty']) ||
+          (memberActive(collegeId) && resource.data.studentId == request.auth.uid);
+        allow create, update, delete: if isValidId(markId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'exam_controller', 'hod', 'faculty']);
+      }
+      match /revaluations/{revalId} {
+        allow get, list: if memberActive(collegeId);
+        allow create: if isValidId(revalId) && memberActive(collegeId) && incoming().status == 'pending';
+        allow update, delete: if isValidId(revalId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'exam_controller', 'hod']);
+      }
+
+      // Placements
+      match /placementCompanies/{companyId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(companyId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'placement_officer']);
+      }
+      match /placementDrives/{driveId} {
+        allow get, list: if memberActive(collegeId);
+        allow create, update, delete: if isValidId(driveId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'placement_officer']);
+      }
+      match /placementApplications/{appId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'placement_officer', 'hod']) ||
+          (memberActive(collegeId) && resource.data.studentId == request.auth.uid);
+        allow create: if isValidId(appId) && memberActive(collegeId) && incoming().status == 'applied';
+        allow update, delete: if isValidId(appId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'placement_officer']);
+      }
+
+      // Finance Ledger (strictly restricted to authorized finance/admin roles)
+      match /financeReceipts/{receiptId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'accountant', 'management']) ||
+          (memberActive(collegeId) && resource.data.studentId == request.auth.uid);
+        allow create, update, delete: if isValidId(receiptId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'accountant']);
+      }
+      match /expenses/{expenseId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'accountant', 'management']);
+        allow create, update, delete: if isValidId(expenseId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'accountant']);
+      }
+
+      // Leaves, Certificates & Inventory
+      match /leaveRequests/{leaveId} {
+        allow get, list: if memberActive(collegeId);
+        allow create: if isValidId(leaveId) && memberActive(collegeId) && incoming().status == 'pending';
+        allow update, delete: if isValidId(leaveId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'hr_manager', 'hod']);
+      }
+      match /certificateRequests/{certId} {
+        allow get, list: if hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'staff', 'admission_officer']) ||
+          (memberActive(collegeId) && resource.data.studentId == request.auth.uid);
+        allow create: if isValidId(certId) && memberActive(collegeId) && incoming().status == 'pending';
+        allow update, delete: if isValidId(certId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'staff', 'admission_officer']);
+      }
+      match /inventory/{itemId} {
+        allow get, list: if isCollegeStaffOrAdmin(collegeId);
+        allow create, update, delete: if isValidId(itemId) && hasCollegeRole(collegeId, ['admin', 'principal', 'vice_principal', 'staff']);
       }
     }
   }

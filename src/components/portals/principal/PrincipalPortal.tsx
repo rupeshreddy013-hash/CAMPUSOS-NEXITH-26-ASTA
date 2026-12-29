@@ -78,6 +78,8 @@ import { AcademicModules } from './AcademicModules';
 import { OperationsAndGovernanceModules } from './OperationsAndGovernanceModules';
 import { ChartCard, DetailDrawer, KpiCard, StatusBadge } from './PrincipalPrimitives';
 import { resetAllSandboxData } from '../../../lib/firestorePersistence';
+import { OperationalModules } from '../OperationalModules';
+import { MAX_MODE_COMMON_TOOLS, MAX_MODE_ROLE_SCREENS } from '../../../lib/erpModulesStore';
 
 type PrincipalPageId =
   | 'Dashboard'
@@ -167,8 +169,7 @@ const SIDEBAR_GROUPS: NavGroup[] = [
       { id: 'search_hub', kind: 'common', label: 'Search Hub', icon: Search },
       { id: 'voice_studio', kind: 'common', label: 'Live Voice', icon: Mic },
       { id: 'campus_maps', kind: 'common', label: 'Campus Maps', icon: MapPin },
-      { id: 'ai_intelligence', kind: 'common', label: 'AI Intelligence', icon: Brain },
-      { id: 'simulators_hub', kind: 'common', label: 'Simulators Hub (14)', icon: Sparkles },
+      { id: 'simulators_hub', kind: 'common', label: 'Preview Simulators', icon: Sparkles },
       { id: 'security_proof', kind: 'common', label: 'Security Proof Lab', icon: ShieldCheck },
       { id: 'ai_settings', kind: 'common', label: 'AI Settings', icon: Sliders },
       { id: 'security_settings', kind: 'common', label: 'Security Settings', icon: Lock },
@@ -196,6 +197,7 @@ interface PrincipalPortalProps {
   grievances: GrievanceRecord[];
   accessRequests: SupportAccessRequest[];
   auditLogs: AuditLogRecord[];
+  generationMode?: 'default' | 'max';
   showSandboxSwitcher?: boolean;
   onToggleTheme: () => void;
   onExitHome: () => void;
@@ -224,6 +226,7 @@ export function PrincipalPortal({
   grievances,
   accessRequests,
   auditLogs,
+  generationMode = 'default',
   showSandboxSwitcher = false,
   onToggleTheme,
   onExitHome,
@@ -377,6 +380,14 @@ export function PrincipalPortal({
 
         <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-2">
           {SIDEBAR_GROUPS.map((group) => {
+            const visibleItems = group.items.filter((item) => {
+              if (generationMode === 'default') {
+                if (item.kind === 'page' && MAX_MODE_ROLE_SCREENS.has(item.id)) return false;
+                if (item.kind === 'common' && MAX_MODE_COMMON_TOOLS.has(item.id as CommonScreenId)) return false;
+              }
+              return true;
+            });
+            if (visibleItems.length === 0) return null;
             const isOpen = expandedGroups[group.id] ?? true;
             return (
               <div key={group.id}>
@@ -389,7 +400,7 @@ export function PrincipalPortal({
                 </button>
                 {isOpen && (
                   <div className="mt-0.5 space-y-0.5">
-                    {group.items.map((item) => {
+                    {visibleItems.map((item) => {
                       const Icon = item.icon;
                       const active =
                         item.kind === 'page'
@@ -635,10 +646,22 @@ export function PrincipalPortal({
                     <button onClick={() => setActivePage('Campus Intelligence')} className="text-[11px] text-purple-300 hover:underline">Open →</button>
                   </div>
                   <ul className="space-y-2 text-xs text-slate-200">
-                    <li className="rounded-xl border border-rose-500/25 bg-rose-500/10 p-2.5">{atRiskStudentsCount || 24} students require attendance review.</li>
-                    <li className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-2.5">{pendingApprovalsCount} administrative requests await approval.</li>
-                    <li className="rounded-xl border border-purple-500/25 bg-purple-500/10 p-2.5">Civil & Mechanical department attendance require attention.</li>
+                    <li className="rounded-xl border border-rose-500/25 bg-rose-500/10 p-2.5">
+                      {atRiskStudentsCount} student{atRiskStudentsCount === 1 ? '' : 's'} currently below 75% attendance.
+                    </li>
+                    <li className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-2.5">
+                      {pendingApprovalsCount} administrative request{pendingApprovalsCount === 1 ? '' : 's'} awaiting approval.
+                    </li>
+                    <li className="rounded-xl border border-purple-500/25 bg-purple-500/10 p-2.5">
+                      {(() => {
+                        const lowDepts = liveDeptBars.filter((d) => d.pct < 80);
+                        if (liveDeptBars.length === 0) return 'No student attendance records synced yet.';
+                        if (lowDepts.length === 0) return 'All active departments are above 80% attendance.';
+                        return `${lowDepts.map((d) => d.dept).join(', ')} department attendance require attention.`;
+                      })()}
+                    </li>
                   </ul>
+                  <span className="sr-only">{generationMode}</span>
                 </div>
 
                 <div className="campus-card p-5 space-y-3">
@@ -675,6 +698,20 @@ export function PrincipalPortal({
                 </div>
               </div>
             </div>
+          ) : ['Library', 'Hostel', 'Transport', 'Examinations', 'Placements', 'Finance'].includes(activePage) ? (
+            <OperationalModules
+              moduleKey={
+                activePage === 'Examinations'
+                  ? 'exams'
+                  : (activePage.toLowerCase() as 'library' | 'hostel' | 'transport' | 'placements' | 'finance')
+              }
+              activeRole={activeRole}
+              authMode={authMode}
+              college={activeCollege}
+              students={students}
+              faculty={faculty}
+              userName={userName}
+            />
           ) : isAcademicModule ? (
             <AcademicModules
               section={activePage as 'Students' | 'Faculty' | 'Academics' | 'Attendance' | 'Examinations'}

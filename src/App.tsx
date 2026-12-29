@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
+import { collection, getDocs, limit, query } from 'firebase/firestore';
 import {
   AdmissionRecord,
   AppTopRoute,
@@ -9,6 +10,7 @@ import {
   CampusStateData,
   CollegeSiteConfig,
   CollegeSummary,
+  FacultyRecord,
   GrievanceRecord,
   NoticeRecord,
   PortalRole,
@@ -17,6 +19,7 @@ import {
 } from './types/campus';
 import {
   auth,
+  db,
   signOutUser,
   SUPER_ADMIN_EMAIL,
   testFirestoreConnection,
@@ -178,6 +181,15 @@ export default function App() {
   // Multi-college workspace state (hydrated from persistent backend database with localStorage offline mirror)
   const [demoState, setDemoState] = useState<CampusStateData>(() => loadDemoStateFromStorage());
   const [realColleges, setRealColleges] = useState<CollegeSummary[]>([]);
+  const [realTenantData, setRealTenantData] = useState<{
+    collegeId: string;
+    students: StudentRecord[];
+    faculty: FacultyRecord[];
+    attendance: AttendanceRecord[];
+    notices: NoticeRecord[];
+    admissions: AdmissionRecord[];
+    grievances: GrievanceRecord[];
+  } | null>(null);
   const dbHydratedRef = useRef(false);
   const dbSkipNextSaveRef = useRef(false);
 
@@ -274,6 +286,47 @@ export default function App() {
     });
     return unsub;
   }, []);
+
+  // Hydrate real institutional subcollections from Firestore (bounded queries, strict tenant isolation)
+  useEffect(() => {
+    const targetCollege = realColleges.find((c) => c.collegeId === activeCollegeId);
+    if (authMode !== 'real' || !firebaseUser || !targetCollege || targetCollege.isDemo) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const loadCol = async <T,>(sub: string): Promise<T[]> => {
+        try {
+          const snap = await getDocs(query(collection(db, `colleges/${activeCollegeId}/${sub}`), limit(100)));
+          return snap.docs.map((d) => ({ ...(d.data() as T) }));
+        } catch {
+          return [];
+        }
+      };
+      const [students, faculty, attendance, notices, admissions, grievances] = await Promise.all([
+        loadCol<StudentRecord>('students'),
+        loadCol<FacultyRecord>('faculty'),
+        loadCol<AttendanceRecord>('attendance'),
+        loadCol<NoticeRecord>('notices'),
+        loadCol<AdmissionRecord>('admissions'),
+        loadCol<GrievanceRecord>('grievances'),
+      ]);
+      if (!cancelled) {
+        setRealTenantData({
+          collegeId: activeCollegeId,
+          students,
+          faculty,
+          attendance,
+          notices,
+          admissions,
+          grievances,
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authMode, firebaseUser, activeCollegeId, realColleges]);
 
   // Support dynamic SaaS URLs safely (URL NEVER grants permissions on its own!)
   useEffect(() => {
@@ -570,6 +623,14 @@ export default function App() {
     if (authMode === 'real' && firebaseUser) {
       await registerCollegeInFirestore(college, firebaseUser.uid);
       setRealColleges((prev) => [college, ...prev]);
+      setDemoState((prev) => ({
+        ...prev,
+        colleges: [
+          { ...college, status: 'pending' },
+          ...prev.colleges.filter((c) => c.collegeId !== college.collegeId),
+        ],
+        draftSites: { ...prev.draftSites, [college.collegeId]: site },
+      }));
       showToast(`Submitted ${college.name} to Firestore as pending approval.`);
       return;
     }
@@ -910,7 +971,12 @@ export default function App() {
                 }}
                 onBackToEditor={() => {
                   setIsDraftPreview(false);
-                  enterDemoSandbox('admin', resolvedSiteConfig.collegeId);
+                  if (authMode === 'real' && firebaseUser) {
+                    setRoute('portal');
+                    pushPathIfNeeded(buildCollegePortalPath(resolvedSiteConfig.slug, activeRole));
+                  } else {
+                    enterDemoSandbox('admin', resolvedSiteConfig.collegeId);
+                  }
                 }}
                 onSaveDraft={() => {
                   setDemoState((prev) => ({
@@ -1078,9 +1144,40 @@ export default function App() {
             />
           )}
 
-          {/* 15 ROLE-BASED ERP PORTALS */}
+          {/* 18 ROLE-BASED ERP PORTALS */}
           {route === 'portal' && (() => {
             const isRealNonDemo = authMode === 'real' && !activeCollege.isDemo;
+            const liveReal =
+              isRealNonDemo && realTenantData?.collegeId === activeCollege.collegeId
+                ? realTenantData
+                : null;
+            const emptySite: CollegeSiteConfig = {
+              collegeId: activeCollege.collegeId,
+              slug: activeCollege.slug,
+              name: activeCollege.name,
+              tagline: '',
+              location: activeCollege.location || '',
+              phone: '',
+              email: activeCollege.officialEmail || '',
+              affiliation: activeCollege.affiliation || '',
+              primaryColor: activeCollege.primaryColor || '#7C3AED',
+              secondaryColor: '#2563EB',
+              templateId: activeCollege.templateId || 'neon-modern',
+              logoInitials: activeCollege.slug.slice(0, 2).toUpperCase(),
+              aboutText: '',
+              visionText: '',
+              missionText: '',
+              chairmanName: '',
+              chairmanMessage: '',
+              principalName: '',
+              principalMessage: '',
+              enabledPages: [],
+              departments: [],
+              events: [],
+              generationMode: 'default',
+              isPublished: activeCollege.status === 'active',
+              updatedAt: activeCollege.updatedAt || new Date().toISOString(),
+            };
             return (
             <ErpPortalWorkspace
               authMode={authMode}
@@ -1092,20 +1189,26 @@ export default function App() {
               activeCollege={activeCollege}
               allColleges={isRealNonDemo ? realColleges : demoState.colleges}
               draftSite={
-                demoState.draftSites[activeCollege.collegeId] ||
-                demoState.publishedSites[activeCollege.collegeId] ||
-                demoState.publishedSites['srec-demo']
+                isRealNonDemo
+                  ? demoState.draftSites[activeCollege.collegeId] ||
+                    demoState.publishedSites[activeCollege.collegeId] ||
+                    emptySite
+                  : demoState.draftSites[activeCollege.collegeId] ||
+                    demoState.publishedSites[activeCollege.collegeId] ||
+                    demoState.publishedSites['srec-demo']
               }
               publishedSite={
-                demoState.publishedSites[activeCollege.collegeId] ||
-                demoState.publishedSites['srec-demo']
+                isRealNonDemo
+                  ? demoState.publishedSites[activeCollege.collegeId] || emptySite
+                  : demoState.publishedSites[activeCollege.collegeId] ||
+                    demoState.publishedSites['srec-demo']
               }
-              students={isRealNonDemo ? [] : (demoState.studentsByCollege[activeCollege.collegeId] || [])}
-              faculty={isRealNonDemo ? [] : (demoState.facultyByCollege[activeCollege.collegeId] || [])}
-              attendance={isRealNonDemo ? [] : (demoState.attendanceByCollege[activeCollege.collegeId] || [])}
-              notices={isRealNonDemo ? [] : (demoState.noticesByCollege[activeCollege.collegeId] || [])}
-              admissions={isRealNonDemo ? [] : (demoState.admissionsByCollege[activeCollege.collegeId] || [])}
-              grievances={isRealNonDemo ? [] : (demoState.grievancesByCollege[activeCollege.collegeId] || [])}
+              students={isRealNonDemo ? (liveReal?.students || []) : (demoState.studentsByCollege[activeCollege.collegeId] || [])}
+              faculty={isRealNonDemo ? (liveReal?.faculty || []) : (demoState.facultyByCollege[activeCollege.collegeId] || [])}
+              attendance={isRealNonDemo ? (liveReal?.attendance || []) : (demoState.attendanceByCollege[activeCollege.collegeId] || [])}
+              notices={isRealNonDemo ? (liveReal?.notices || []) : (demoState.noticesByCollege[activeCollege.collegeId] || [])}
+              admissions={isRealNonDemo ? (liveReal?.admissions || []) : (demoState.admissionsByCollege[activeCollege.collegeId] || [])}
+              grievances={isRealNonDemo ? (liveReal?.grievances || []) : (demoState.grievancesByCollege[activeCollege.collegeId] || [])}
               invitations={
                 isRealNonDemo
                   ? []
